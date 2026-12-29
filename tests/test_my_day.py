@@ -1,455 +1,749 @@
-"""Tests for My Day. All use a temporary database - never the real one."""
+"""Automated test suite for My Day (strictly uses temporary databases, never live user DB)."""
+
 from __future__ import annotations
 
+import json
 import os
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import date, datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
 
-from zoneinfo import ZoneInfo
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-
-TK = ZoneInfo("Asia/Kolkata")
-
-import my_day.db as db_module
-from my_day.db import (Database, DB_PATH, SETTINGS_PATH, local_now, now_str,
-                       parse_date, occurrence_dates, reminder_fire_at)
-from my_day.quick_add import parse
-from my_day.reminders import run_checker, _check_briefs
-
-REAL_SETTINGS_PATH = SETTINGS_PATH
-
-
-def make_db():
-    fd, path = tempfile.mkstemp(suffix=".db")
-    os.close(fd)
-    sfd, spath = tempfile.mkstemp(suffix=".json")
-    os.close(sfd)
-    os.unlink(spath)
-    db_module.SETTINGS_PATH = spath
-    return Database(path)
-
-
-class FakeSender:
-    """Captures notify-send calls; can be configured to fail."""
-
-    def __init__(self, fail=False):
-        self.calls = []
-        self.fail = fail
-
-    def __call__(self, title, body):
-        self.calls.append((title, body))
-        if self.fail:
-            raise RuntimeError("notify-send: boom")
-        return True, ""
+from my_day.constants import (
+    PRIORITY_HIGH,
+    REMINDER_10M,
+    REMINDER_1D,
+    REMINDER_1H,
+    REMINDER_AT_START,
+    REMINDER_NONE,
+    REPEAT_DAILY,
+    REPEAT_ONCE,
+    REPEAT_WEEKDAYS,
+    TYPE_CALL,
+    TYPE_MEETING,
+    TYPE_TASK,
+)
+from my_day.db import Database
+from my_day.notify import NotifyResult
+from my_day.quick_add import format_reminder_preview, parse_quick_add
+from my_day.reminders import (
+    dismiss_reminder,
+    run_reminder_check,
+    snooze_reminder,
+)
+from my_day.settings import SettingsStore
+from my_day.timeutil import LOCAL_TZ, date_for_dt
 
 
-class PathsTests(unittest.TestCase):
-    def test_default_paths(self):
-        self.assertEqual(
-            DB_PATH,
-            os.path.expanduser("~/.local/share/my-day/my-day.db"))
-        self.assertEqual(
-            SETTINGS_PATH,
-            os.path.expanduser("~/.config/my-day/settings.json"))
+class TempEnvMixin:
+    """Provides isolated temporary DB and config paths for every test."""
+
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmpdir.name)
+        self.db_path = self.tmp_path / "my-day.db"
+        self.config_dir = self.tmp_path / "config"
+        self.settings_path = self.config_dir / "settings.json"
+        self.db = Database(self.db_path)
+        self.settings = SettingsStore(self.settings_path)
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
 
 
 class QuickAddTests(unittest.TestCase):
-    def fixed(self, iso):
-        return datetime.fromisoformat(iso).replace(tzinfo=TK)
+    def setUp(self) -> None:
+        # Tuesday 2026-12-29 10:59 Asia/Kolkata
+        self.now = datetime(2026, 12, 29, 10, 59, tzinfo=LOCAL_TZ)
 
-    def test_call_tomorrow_reminder(self):
-        r = parse("Call someone tomorrow 11 AM remind 10 min before",
-                  now=self.fixed("2026-12-29 10:00:00"))
-        self.assertTrue(r.ok, r.problems)
-        self.assertEqual(r.task_type, "Call")
-        self.assertEqual(r.call_person, "someone")
-        self.assertEqual(r.due_date, date(2026, 12, 30))
-        self.assertEqual(r.start_time, "11:00")
-        self.assertEqual(r.reminder_mode, "10min")
+    def test_four_required_examples(self) -> None:
+        r1 = parse_quick_add("Call someone tomorrow 11 AM remind 10 min before", now=self.now)
+        self.assertTrue(r1.ok)
+        self.assertFalse(r1.needs_clarification)
+        self.assertEqual(r1.title, "Call someone")
+        self.assertEqual(r1.due_date, "2026-12-30")
+        self.assertEqual(r1.start_time, "11:00")
+        self.assertEqual(r1.task_type, TYPE_CALL)
+        self.assertEqual(r1.call_person, "someone")
+        self.assertEqual(r1.reminder_mode, REMINDER_10M)
+        self.assertIn("10:50", r1.preview_reminder_time or "")
+        self.assertIn("10:50", format_reminder_preview(r1))
 
-    def test_pay_bill_important(self):
-        r = parse("Pay bill today 6 PM important",
-                  now=self.fixed("2026-12-29 10:00:00"))
+        r2 = parse_quick_add("Pay bill today 6 PM important", now=self.now)
+        self.assertTrue(r2.ok)
+        self.assertEqual(r2.title, "Pay bill")
+        self.assertEqual(r2.due_date, "2026-12-29")
+        self.assertEqual(r2.start_time, "18:00")
+        self.assertTrue(r2.important)
+        self.assertEqual(r2.task_type, TYPE_TASK)
+
+        r3 = parse_quick_add("Gym daily 7 AM", now=self.now)
+        self.assertTrue(r3.ok)
+        self.assertEqual(r3.title, "Gym")
+        self.assertEqual(r3.due_date, "2026-12-29")
+        self.assertEqual(r3.start_time, "07:00")
+        self.assertEqual(r3.repeat_mode, REPEAT_DAILY)
+
+        r4 = parse_quick_add("Team meeting Friday 10:30 AM remind 1 hour before", now=self.now)
+        self.assertTrue(r4.ok)
+        self.assertEqual(r4.title, "Team meeting")
+        self.assertEqual(r4.due_date, "2027-01-01")  # Next Friday after Tue Dec 29 2026
+        self.assertEqual(r4.start_time, "10:30")
+        self.assertEqual(r4.task_type, TYPE_MEETING)
+        self.assertEqual(r4.reminder_mode, REMINDER_1H)
+        self.assertIn("09:30", r4.preview_reminder_time or "")
+
+    def test_no_date_task_defaults_with_notice(self) -> None:
+        r = parse_quick_add("Buy milk", now=self.now)
         self.assertTrue(r.ok)
-        self.assertEqual(r.task_type, "Task")
-        self.assertEqual(r.due_date, date(2026, 12, 29))
-        self.assertEqual(r.start_time, "18:00")
-        self.assertTrue(r.important)
-
-    def test_gym_daily(self):
-        r = parse("Gym daily 7 AM", now=self.fixed("2026-12-29 10:00:00"))
-        self.assertTrue(r.ok)
-        self.assertEqual(r.repeat_mode, "daily")
-        self.assertEqual(r.start_time, "07:00")
-        self.assertEqual(r.due_date, date(2026, 12, 29))
-
-    def test_team_meeting_friday(self):
-        r = parse("Team meeting Friday 10:30 AM remind 1 hour before",
-                  now=self.fixed("2026-12-29 10:00:00"))
-        self.assertTrue(r.ok)
-        # Only Call is auto-detected from the word "call"; "meeting" stays
-        # in the title, type defaults to Task (user fixes it in the preview).
-        self.assertEqual(r.task_type, "Task")
-        self.assertEqual(r.title, "Team meeting")
-        self.assertEqual(r.due_date.weekday(), 4)  # Friday
-        self.assertEqual(r.start_time, "10:30")
-        self.assertEqual(r.reminder_mode, "1hour")
-
-    def test_no_date_task(self):
-        r = parse("Buy milk", now=self.fixed("2026-12-29 10:00:00"))
-        self.assertTrue(r.ok)
+        self.assertFalse(r.needs_clarification)
         self.assertEqual(r.title, "Buy milk")
-        self.assertEqual(r.due_date, date(2026, 12, 29))
+        self.assertEqual(r.due_date, "2026-12-29")
         self.assertIsNone(r.start_time)
+        self.assertFalse(r.explicit_date)
+        self.assertTrue(len(r.warnings) >= 1)
 
-    def test_bad_input_asks(self):
-        r = parse("", now=self.fixed("2026-12-29 10:00:00"))
-        self.assertFalse(r.ok)
-        self.assertTrue(r.problems)
-        r2 = parse("   ", now=self.fixed("2026-12-29 10:00:00"))
-        self.assertFalse(r2.ok)
+    def test_bad_inputs_ask_instead_of_guessing(self) -> None:
+        bad_inputs = [
+            "",
+            "   ",
+            "???",
+            "tomorrow 11 AM important",
+            "Call someone 25:99",
+            "Meeting 14:00 PM",
+            "Call someone at 10",
+            "Pay bill 2026-02-30 11 AM",
+            "Call someone tomorrow remind 10 min before",
+            "Pay bill today tomorrow 6 PM",
+            "Pay bill today 6 PM remind someday",
+        ]
+        for text in bad_inputs:
+            with self.subTest(text=text):
+                res = parse_quick_add(text, now=self.now)
+                self.assertFalse(res.ok, f"Expected bad input {text!r} not to be ok")
+                self.assertTrue(res.needs_clarification)
+                self.assertTrue(len(res.questions) > 0)
+
+    def test_24h_time_and_explicit_date(self) -> None:
+        r = parse_quick_add("Dentist 2027-01-05 14:30", now=self.now)
+        self.assertTrue(r.ok)
+        self.assertEqual(r.due_date, "2027-01-05")
+        self.assertEqual(r.start_time, "14:30")
 
 
-class RepeatTests(unittest.TestCase):
-    def setUp(self):
-        self.db = make_db()
-
-    def tearDown(self):
-        self.db.close()
-
-    def _add(self, **kw):
-        fields = dict(title="Task", notes="", due_date="2026-12-29",
-                      start_time=None, priority="normal", important=0,
-                      task_type="Task", call_person="", call_phone="",
-                      repeat_mode="once", reminder_mode="none",
-                      custom_minutes=0)
-        fields.update(kw)
-        return self.db.add_task(fields)
-
-    def test_daily_complete_today_tomorrow_open(self):
-        tid = self._add(repeat_mode="daily", start_time="09:00",
-                        reminder_mode="none")
+class RecurrenceAndCalendarTests(TempEnvMixin, unittest.TestCase):
+    def test_daily_complete_today_leaves_tomorrow_open(self) -> None:
         today = date(2026, 12, 29)
-        tom = date(2026, 12, 30)
-        self.db.set_instance(tid, today, "done",
-                             "2026-12-29 09:00:00")
-        self.assertEqual(self.db.instance_status(tid, today), "done")
-        self.assertEqual(self.db.instance_status(tid, tom), "pending")
+        tomorrow = today + timedelta(days=1)
+        task = self.db.create_task(
+            title="Gym",
+            due_date=today,
+            start_time="07:00",
+            repeat_mode=REPEAT_DAILY,
+        )
 
-    def test_weekday_absent_sat_sun(self):
-        tid = self._add(repeat_mode="weekdays", start_time="09:00",
-                        due_date="2026-12-25")  # a Friday
-        mon = date(2026, 12, 28)   # Monday
-        sat = date(2026, 1, 3)     # Saturday
-        sun = date(2026, 1, 4)     # Sunday
-        self.assertEqual(self.db.instance_status(tid, mon), "pending")
-        self.assertIsNone(self.db.instance_status(tid, sat))
-        self.assertIsNone(self.db.instance_status(tid, sun))
+        self.db.set_occurrence_done(task.id, today, done=True, now=datetime(2026, 12, 29, 7, 45, tzinfo=LOCAL_TZ))
 
-    def test_skip_one_day_keeps_series(self):
-        tid = self._add(repeat_mode="daily", start_time="09:00")
-        d1 = date(2026, 12, 29)
-        d2 = date(2026, 12, 30)
-        d3 = date(2026, 12, 31)
-        self.db.set_instance(tid, d2, "skipped")
-        self.assertEqual(self.db.instance_status(tid, d1), "pending")
-        self.assertEqual(self.db.instance_status(tid, d2), "skipped")
-        self.assertEqual(self.db.instance_status(tid, d3), "pending")
+        today_occs = self.db.get_tasks_for_date(today)
+        tmrw_occs = self.db.get_tasks_for_date(tomorrow)
+        self.assertEqual(len(today_occs), 1)
+        self.assertTrue(today_occs[0].is_done)
+        self.assertEqual(len(tmrw_occs), 1)
+        self.assertTrue(tmrw_occs[0].is_open)
 
+        # Unticking undoes completion cleanly
+        self.db.set_occurrence_done(task.id, today, done=False)
+        self.assertTrue(self.db.get_tasks_for_date(today)[0].is_open)
 
-class CalendarTZTests(unittest.TestCase):
-    """Asia/Kolkata grouping: 00:30 and 23:30 stay on their local date."""
-    def setUp(self):
-        self.db = make_db()
+    def test_weekday_task_absent_on_saturday_and_sunday(self) -> None:
+        # 2026-12-28 is Monday
+        self.db.create_task(
+            title="Standup",
+            due_date="2026-12-28",
+            start_time="09:30",
+            repeat_mode=REPEAT_WEEKDAYS,
+        )
+        # Mon-Fri (Dec 28..Jan 1) present; Sat Jan 2 & Sun Jan 3 absent; Mon Jan 4 present
+        for offset in range(0, 5):
+            d = date(2026, 12, 28) + timedelta(days=offset)
+            self.assertEqual(len(self.db.get_tasks_for_date(d)), 1, f"Expected present on {d}")
+        self.assertEqual(len(self.db.get_tasks_for_date(date(2027, 1, 2))), 0)  # Saturday
+        self.assertEqual(len(self.db.get_tasks_for_date(date(2027, 1, 3))), 0)  # Sunday
+        self.assertEqual(len(self.db.get_tasks_for_date(date(2027, 1, 4))), 1)  # Monday
 
-    def tearDown(self):
-        self.db.close()
+    def test_skip_one_day_keeps_series(self) -> None:
+        task = self.db.create_task(
+            title="Read",
+            due_date="2026-12-29",
+            repeat_mode=REPEAT_DAILY,
+        )
+        self.db.skip_occurrence(task.id, "2026-12-29")
 
-    def test_same_local_date_across_midnight(self):
-        t1 = self.db.add_task(dict(title="Early", due_date="2026-12-29",
-                                   start_time="00:30", priority="normal",
-                                   important=0, task_type="Task",
-                                   call_person="", call_phone="",
-                                   repeat_mode="once", reminder_mode="none",
-                                   custom_minutes=0))
-        t2 = self.db.add_task(dict(title="Late", due_date="2026-12-29",
-                                   start_time="23:30", priority="normal",
-                                   important=0, task_type="Task",
-                                   call_person="", call_phone="",
-                                   repeat_mode="once", reminder_mode="none",
-                                   custom_minutes=0))
-        d = date(2026, 12, 29)
-        tasks = self.db.tasks_for_date(d)
-        titles = [t["title"] for t in tasks]
-        self.assertIn("Early", titles)
-        self.assertIn("Late", titles)
-        self.assertEqual(self.db.instance_status(t1, d), "pending")
-        self.assertEqual(self.db.instance_status(t2, d), "pending")
-        self.assertIsNone(self.db.instance_status(t1, date(2026, 12, 28)))
-        self.assertIsNone(self.db.instance_status(t2, date(2026, 12, 30)))
+        dec29 = self.db.get_tasks_for_date("2026-12-29")
+        dec30 = self.db.get_tasks_for_date("2026-12-30")
+        self.assertEqual(len(dec29), 1)
+        self.assertTrue(dec29[0].is_skipped)
+        self.assertEqual(len(dec30), 1)
+        self.assertTrue(dec30[0].is_open)
 
-    def test_open_task_count_and_completion_mark(self):
-        tid = self.db.add_task(dict(title="X", due_date="2026-12-29",
-                                    start_time=None, priority="normal",
-                                    important=0, task_type="Task",
-                                    call_person="", call_phone="",
-                                    repeat_mode="once", reminder_mode="none",
-                                    custom_minutes=0))
-        d = date(2026, 12, 29)
-        self.assertEqual(self.db.open_task_count(d), 1)
-        self.assertFalse(self.db.date_fully_completed(d))
-        self.db.set_instance(tid, d, "done", "2026-12-29 20:00:00")
-        self.assertEqual(self.db.open_task_count(d), 0)
-        self.assertTrue(self.db.date_fully_completed(d))
+    def test_calendar_grouping_asia_kolkata_no_utc_shift(self) -> None:
+        dt_early = datetime(2026, 12, 29, 0, 30, tzinfo=LOCAL_TZ)
+        dt_late = datetime(2026, 12, 29, 23, 30, tzinfo=LOCAL_TZ)
+        self.assertEqual(date_for_dt(dt_early).isoformat(), "2026-12-29")
+        self.assertEqual(date_for_dt(dt_late).isoformat(), "2026-12-29")
+
+        t1 = self.db.create_task(title="Early check", due_date=date_for_dt(dt_early), start_time="00:30")
+        t2 = self.db.create_task(title="Late check", due_date=date_for_dt(dt_late), start_time="23:30")
+
+        summary = self.db.get_month_summary(2026, 12)
+        self.assertEqual(summary["2026-12-29"], {"open": 2, "done": 0})
+        self.assertEqual(summary["2026-12-28"], {"open": 0, "done": 0})
+
+        self.db.set_occurrence_done(t1.id, "2026-12-29", done=True, now=dt_early)
+        self.db.set_occurrence_done(t2.id, "2026-12-29", done=True, now=dt_late)
+        summary_after = self.db.get_month_summary(2026, 12)
+        self.assertEqual(summary_after["2026-12-29"], {"open": 0, "done": 2})
 
 
-class ReminderCheckerTests(unittest.TestCase):
-    def setUp(self):
-        self.db = make_db()
-        self.sender = FakeSender()
-        # Briefs off so real clock time (>= 08:00) doesn't fire briefs here.
-        self.db.update_settings({"notifications_on": True,
-                                 "morning_brief": {"on": False},
-                                 "evening_brief": {"on": False}})
+class ReminderCheckerTests(TempEnvMixin, unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        # Disable morning/evening briefs in isolated reminder tests unless testing briefs
+        self.settings.save_full(
+            {
+                "notifications_on": True,
+                "morning_brief": {"on": False, "time": "08:00"},
+                "evening_brief": {"on": False, "time": "20:30"},
+            }
+        )
 
-    def tearDown(self):
-        self.db.close()
+    def test_due_fires_once_and_second_run_dedupes(self) -> None:
+        calls: list[tuple[str, str, str]] = []
 
-    def _add_due_reminder(self, title, due="2026-12-29", start="07:00",
-                          minutes_ago=2, important=0):
-        fields = dict(title=title, notes="", due_date=due,
-                      start_time=start, priority="normal", important=important,
-                      task_type="Task", call_person="", call_phone="",
-                      repeat_mode="once", reminder_mode="none",
-                      custom_minutes=0)
-        tid = self.db.add_task(fields)
-        fire = (local_now() - timedelta(minutes=minutes_ago)).strftime(
-            "%Y-%m-%d %H:%M:%S")
-        self.db.conn.execute(
-            "INSERT INTO reminder_schedule (task_id, occurrence_date, fire_at, kind, fired)"
-            " VALUES (?, ?, ?, 'reminder', 0)",
-            (tid, due, fire))
-        self.db.conn.commit()
-        return tid
+        def fake_sender(title: str, body: str, **kwargs) -> NotifyResult:
+            calls.append((title, body, kwargs.get("urgency", "normal")))
+            return NotifyResult(True)
 
-    def test_due_fires_once(self):
-        tid = self._add_due_reminder("Wake up")
-        res = run_checker(send_notification=self.sender, db_path=self.db.path)
-        sent = [r for r in res if r["status"] == "Sent"]
-        self.assertEqual(len(sent), 1)
-        self.assertEqual(self.sender.calls[0][0], "Wake up")
+        self.db.create_task(
+            title="Call Alex",
+            due_date="2026-12-29",
+            start_time="11:00",
+            task_type=TYPE_CALL,
+            call_person="Alex",
+            reminder_mode=REMINDER_10M,
+        )
 
-    def test_second_run_dedupes(self):
-        tid = self._add_due_reminder("Wake up")
-        run_checker(send_notification=self.sender, db_path=self.db.path)
-        self.sender.calls.clear()
-        res = run_checker(send_notification=self.sender, db_path=self.db.path)
-        self.assertEqual([r for r in res if r["status"] == "Sent"], [])
-        self.assertEqual(self.sender.calls, [])
+        # At 10:49 -> not due yet
+        s0 = run_reminder_check(
+            self.db,
+            self.settings,
+            now=datetime(2026, 12, 29, 10, 49, tzinfo=LOCAL_TZ),
+            sender=fake_sender,
+        )
+        self.assertEqual(s0.sent, 0)
+        self.assertEqual(len(calls), 0)
 
-    def test_snooze_refires(self):
-        tid = self._add_due_reminder("Wake up")
-        run_checker(send_notification=self.sender, db_path=self.db.path)
-        self.sender.calls.clear()
-        # Snooze row not yet due
-        self.db.insert_schedule(tid, "2026-12-29",
-                                (local_now() + timedelta(minutes=5))
-                                .strftime("%Y-%m-%d %H:%M:%S"),
-                                kind="snooze")
-        run_checker(send_notification=self.sender, db_path=self.db.path)
-        self.assertEqual(self.sender.calls, [])
-        # Snooze time arrives -> it fires again
-        self.db.conn.execute(
-            "UPDATE reminder_schedule SET fire_at=? WHERE kind='snooze'",
-            ((local_now() - timedelta(minutes=1))
-             .strftime("%Y-%m-%d %H:%M:%S"),))
-        self.db.conn.commit()
-        self.sender.calls.clear()
-        run_checker(send_notification=self.sender, db_path=self.db.path)
-        self.assertEqual(len(self.sender.calls), 1)
+        # At 10:50 -> fires once with "Call Alex" in body
+        s1 = run_reminder_check(
+            self.db,
+            self.settings,
+            now=datetime(2026, 12, 29, 10, 50, tzinfo=LOCAL_TZ),
+            sender=fake_sender,
+        )
+        self.assertEqual(s1.sent, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "Call Alex")
+        self.assertIn("Call Alex", calls[0][1])
 
-    def test_important_repeats_after_10_min(self):
-        tid = self._add_due_reminder("Important call", important=1)
-        run_checker(send_notification=self.sender, db_path=self.db.path)
-        self.assertEqual(len(self.sender.calls), 1)
-        # A repeat row should have been scheduled 10 minutes later
-        rows = self.db.conn.execute(
-            "SELECT fire_at FROM reminder_schedule WHERE task_id=? AND fired=0",
-            (tid,)).fetchall()
-        self.assertTrue(any(
-            datetime.strptime(r["fire_at"], "%Y-%m-%d %H:%M:%S")
-            > local_now().replace(tzinfo=None)
-            for r in rows), "no repeat row scheduled")
-        # Make that repeat row overdue and run again -> fires again
-        self.db.conn.execute(
-            "UPDATE reminder_schedule SET fire_at=? WHERE task_id=? AND fired=0",
-            ((local_now() - timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S"),
-             tid))
-        self.db.conn.commit()
-        self.sender.calls.clear()
-        run_checker(send_notification=self.sender, db_path=self.db.path)
-        self.assertEqual(len(self.sender.calls), 1)
+        # Second run in same minute -> deduped
+        s2 = run_reminder_check(
+            self.db,
+            self.settings,
+            now=datetime(2026, 12, 29, 10, 50, 30, tzinfo=LOCAL_TZ),
+            sender=fake_sender,
+        )
+        self.assertEqual(s2.sent, 0)
+        self.assertEqual(len(calls), 1)
 
-    def test_done_never_fires(self):
-        tid = self._add_due_reminder("Wake up")
-        self.db.set_instance(tid, date(2026, 12, 29), "done",
-                             "2026-12-29 06:00:00")
-        run_checker(send_notification=self.sender, db_path=self.db.path)
-        self.assertEqual(self.sender.calls, [])
-        run_checker(send_notification=self.sender, db_path=self.db.path)
-        self.assertEqual(self.sender.calls, [])
+    def test_snooze_refires_without_altering_task_date_time(self) -> None:
+        sent_titles: list[str] = []
 
-    def test_notifications_off_records_skipped(self):
-        self.db.update_settings({"notifications_on": False})
-        tid = self._add_due_reminder("Wake up")
-        res = run_checker(send_notification=self.sender, db_path=self.db.path)
-        self.assertEqual(self.sender.calls, [])
-        skipped = [r for r in res if r["status"] == "Skipped"]
-        self.assertEqual(len(skipped), 1)
-        self.assertEqual(skipped[0]["reason"], "notifications disabled")
-        hist = self.db.history(5)
+        def fake_sender(title: str, body: str, **kwargs) -> NotifyResult:
+            sent_titles.append(title)
+            return NotifyResult(True)
+
+        task = self.db.create_task(
+            title="Submit report",
+            due_date="2026-12-29",
+            start_time="11:00",
+            reminder_mode=REMINDER_AT_START,
+        )
+        t0 = datetime(2026, 12, 29, 11, 0, tzinfo=LOCAL_TZ)
+        run_reminder_check(self.db, self.settings, now=t0, sender=fake_sender)
+        self.assertEqual(len(sent_titles), 1)
+
+        # Snooze 10 minutes at 11:01 -> fire_at becomes 11:11, task start_time stays 11:00
+        snooze_reminder(self.db, task.id, "2026-12-29", "10m", now=datetime(2026, 12, 29, 11, 1, tzinfo=LOCAL_TZ))
+        unchanged = self.db.get_task(task.id)
+        assert unchanged is not None
+        self.assertEqual(unchanged.due_date, "2026-12-29")
+        self.assertEqual(unchanged.start_time, "11:00")
+
+        # 11:10 -> not yet due
+        run_reminder_check(self.db, self.settings, now=datetime(2026, 12, 29, 11, 10, tzinfo=LOCAL_TZ), sender=fake_sender)
+        self.assertEqual(len(sent_titles), 1)
+
+        # 11:11 -> re-fires once
+        run_reminder_check(self.db, self.settings, now=datetime(2026, 12, 29, 11, 11, tzinfo=LOCAL_TZ), sender=fake_sender)
+        self.assertEqual(len(sent_titles), 2)
+
+    def test_important_repeats_every_10_min_until_done_or_dismissed(self) -> None:
+        sent_count = 0
+
+        def fake_sender(title: str, body: str, **kwargs) -> NotifyResult:
+            nonlocal sent_count
+            sent_count += 1
+            return NotifyResult(True)
+
+        task = self.db.create_task(
+            title="Take medicine",
+            due_date="2026-12-29",
+            start_time="10:00",
+            important=True,
+            reminder_mode=REMINDER_AT_START,
+        )
+        run_reminder_check(self.db, self.settings, now=datetime(2026, 12, 29, 10, 0, tzinfo=LOCAL_TZ), sender=fake_sender)
+        self.assertEqual(sent_count, 1)
+
+        # 9 min later -> no repeat yet
+        run_reminder_check(self.db, self.settings, now=datetime(2026, 12, 29, 10, 9, tzinfo=LOCAL_TZ), sender=fake_sender)
+        self.assertEqual(sent_count, 1)
+
+        # 10 min later -> repeats
+        run_reminder_check(self.db, self.settings, now=datetime(2026, 12, 29, 10, 10, tzinfo=LOCAL_TZ), sender=fake_sender)
+        self.assertEqual(sent_count, 2)
+
+        # Dismiss stops repeat; Done also stops repeat
+        dismiss_reminder(self.db, task.id, "2026-12-29")
+        run_reminder_check(self.db, self.settings, now=datetime(2026, 12, 29, 10, 25, tzinfo=LOCAL_TZ), sender=fake_sender)
+        self.assertEqual(sent_count, 2)
+
+        # Task 2 marked done before due never fires
+        t2 = self.db.create_task(
+            title="Pay tax",
+            due_date="2026-12-29",
+            start_time="12:00",
+            important=True,
+            reminder_mode=REMINDER_AT_START,
+        )
+        self.db.set_occurrence_done(t2.id, "2026-12-29", done=True)
+        run_reminder_check(self.db, self.settings, now=datetime(2026, 12, 29, 12, 0, tzinfo=LOCAL_TZ), sender=fake_sender)
+        self.assertEqual(sent_count, 2)
+
+    def test_notifications_off_records_skipped_and_turning_on_fires_once(self) -> None:
+        sent_count = 0
+
+        def fake_sender(title: str, body: str, **kwargs) -> NotifyResult:
+            nonlocal sent_count
+            sent_count += 1
+            return NotifyResult(True)
+
+        self.settings.save_partial({"notifications_on": False})
+        self.db.create_task(
+            title="Check gas",
+            due_date="2026-12-29",
+            start_time="11:00",
+            reminder_mode=REMINDER_AT_START,
+        )
+
+        s1 = run_reminder_check(self.db, self.settings, now=datetime(2026, 12, 29, 11, 0, tzinfo=LOCAL_TZ), sender=fake_sender)
+        self.assertEqual(s1.sent, 0)
+        self.assertEqual(s1.skipped, 1)
+        self.assertEqual(sent_count, 0)
+
+        hist = self.db.get_reminder_history()
         self.assertEqual(hist[0]["status"], "Skipped")
-        self.assertEqual(hist[0]["reason"], "notifications disabled")
-        # Row remains unconsumed: turning ON fires it exactly once
-        self.db.update_settings({"notifications_on": True})
-        self.sender.calls.clear()
-        run_checker(send_notification=self.sender, db_path=self.db.path)
-        self.assertEqual(len(self.sender.calls), 1)
-        self.assertEqual(self.sender.calls[0][0], "Wake up")
+        self.assertIn("OFF", hist[0]["reason"])
 
-    def test_notify_send_failure_records_failed(self):
-        self.sender.fail = True
-        tid = self._add_due_reminder("Wake up")
-        run_checker(send_notification=self.sender, db_path=self.db.path)
-        self.assertEqual(self.sender.calls, [("Wake up", "07:00")])
-        hist = self.db.history(5)
+        # Turn notifications ON while already due -> fires ONCE, not repeatedly
+        self.settings.save_partial({"notifications_on": True})
+        s2 = run_reminder_check(self.db, self.settings, now=datetime(2026, 12, 29, 11, 2, tzinfo=LOCAL_TZ), sender=fake_sender)
+        s3 = run_reminder_check(self.db, self.settings, now=datetime(2026, 12, 29, 11, 3, tzinfo=LOCAL_TZ), sender=fake_sender)
+        self.assertEqual(s2.sent, 1)
+        self.assertEqual(s3.sent, 0)
+        self.assertEqual(sent_count, 1)
+
+    def test_notify_send_failure_records_failed(self) -> None:
+        def failing_sender(title: str, body: str, **kwargs) -> NotifyResult:
+            return NotifyResult(False, "D-Bus daemon unavailable")
+
+        self.db.create_task(
+            title="Backup check",
+            due_date="2026-12-29",
+            start_time="11:00",
+            reminder_mode=REMINDER_AT_START,
+        )
+        summary = run_reminder_check(
+            self.db,
+            self.settings,
+            now=datetime(2026, 12, 29, 11, 0, tzinfo=LOCAL_TZ),
+            sender=failing_sender,
+        )
+        self.assertEqual(summary.failed, 1)
+        hist = self.db.get_reminder_history()
         self.assertEqual(hist[0]["status"], "Failed")
-        self.assertIn("boom", hist[0]["reason"])
+        self.assertIn("D-Bus", hist[0]["reason"])
 
-    def test_call_task_body(self):
-        fields = dict(title="Call Mom", due_date="2026-12-29",
-                      start_time="11:00", priority="normal", important=0,
-                      task_type="Call", call_person="Mom",
-                      call_phone="+1234567890", repeat_mode="once",
-                      reminder_mode="none", custom_minutes=0)
-        tid = self.db.add_task(fields)
-        fire = (local_now() - timedelta(minutes=2)).strftime(
-            "%Y-%m-%d %H:%M:%S")
-        self.db.conn.execute(
-            "INSERT INTO reminder_schedule (task_id, occurrence_date, fire_at, kind, fired)"
-            " VALUES (?, ?, ?, 'reminder', 0)", (tid, "2026-12-29", fire))
-        self.db.conn.commit()
-        run_checker(send_notification=self.sender, db_path=self.db.path)
-        self.assertEqual(self.sender.calls[0], ("Call Mom", "Call Mom"))
+    def test_one_day_before_and_missed_on_login(self) -> None:
+        sent: list[str] = []
 
+        def fake_sender(title: str, body: str, **kwargs) -> NotifyResult:
+            sent.append(title)
+            return NotifyResult(True)
 
-class BriefTests(unittest.TestCase):
-    def setUp(self):
-        self.db = make_db()
-        self.sender = FakeSender()
-
-    def tearDown(self):
-        self.db.close()
-
-    def test_morning_brief_once_per_day(self):
-        now = datetime(2026, 12, 29, 8, 0, tzinfo=TK)
-        self.db.update_settings({"morning_brief": {"on": True, "time": "08:00"}})
-        _check_briefs(self.db, now, self.db.load_settings(), self.sender)
-        self.assertEqual(len(self.sender.calls), 1)
-        _check_briefs(self.db, now + timedelta(hours=1),
-                      self.db.load_settings(), self.sender)
-        self.assertEqual(len(self.sender.calls), 1)
-
-    def test_missed_brief_shows_once_on_first_login(self):
-        now = datetime(2026, 12, 29, 9, 0, tzinfo=TK)
-        self.db.set_brief_state("morning", "2026-12-28")
-        self.db.update_settings({"morning_brief": {"on": True, "time": "08:00"}})
-        _check_briefs(self.db, now, self.db.load_settings(), self.sender)
-        self.assertEqual(len(self.sender.calls), 1)
-        _check_briefs(self.db, now + timedelta(minutes=5),
-                      self.db.load_settings(), self.sender)
-        self.assertEqual(len(self.sender.calls), 1)
-
-    def test_brief_off_does_not_fire(self):
-        now = datetime(2026, 12, 29, 8, 0, tzinfo=TK)
-        self.db.update_settings({"morning_brief": {"on": False, "time": "08:00"}})
-        _check_briefs(self.db, now, self.db.load_settings(), self.sender)
-        self.assertEqual(self.sender.calls, [])
+        # Tomorrow 10:00 with 1 day before -> fires today at 10:00
+        self.db.create_task(
+            title="Flight",
+            due_date="2026-12-30",
+            start_time="10:00",
+            reminder_mode=REMINDER_1D,
+        )
+        # Laptop was off at 10:00; user logs in at 13:00 -> fires once on login
+        s = run_reminder_check(
+            self.db,
+            self.settings,
+            now=datetime(2026, 12, 29, 13, 0, tzinfo=LOCAL_TZ),
+            sender=fake_sender,
+        )
+        self.assertEqual(s.sent, 1)
+        self.assertEqual(sent, ["Flight"])
 
 
-class PendingMoveTests(unittest.TestCase):
-    def setUp(self):
-        self.db = make_db()
-        self.sender = FakeSender()
+class BriefPendingTemplateTests(TempEnvMixin, unittest.TestCase):
+    def test_morning_and_evening_briefs_once_per_day_missed_login(self) -> None:
+        popups: list[tuple[str, str]] = []
 
-    def tearDown(self):
-        self.db.close()
+        def fake_sender(title: str, body: str, **kwargs) -> NotifyResult:
+            popups.append((title, body))
+            return NotifyResult(True)
 
-    def test_move_only_on_choice(self):
-        tid = self.db.add_task(dict(title="Old task", due_date="2026-12-28",
-                                    start_time="09:00", priority="normal",
-                                    important=0, task_type="Task",
-                                    call_person="", call_phone="",
-                                    repeat_mode="once", reminder_mode="none",
-                                    custom_minutes=0))
-        pending = self.db.overdue_pending()
+        self.db.create_task(
+            title="Call Priya",
+            due_date="2026-12-29",
+            start_time="11:00",
+            task_type=TYPE_CALL,
+            call_person="Priya",
+            important=True,
+        )
+        self.db.create_task(title="Past pending task", due_date="2026-12-28")
+
+        # Laptop was off at 08:00; turns on at 10:15 -> morning brief fires once
+        s1 = run_reminder_check(self.db, self.settings, now=datetime(2026, 12, 29, 10, 15, tzinfo=LOCAL_TZ), sender=fake_sender)
+        s2 = run_reminder_check(self.db, self.settings, now=datetime(2026, 12, 29, 10, 16, tzinfo=LOCAL_TZ), sender=fake_sender)
+        self.assertEqual(s1.briefs_sent, 1)
+        self.assertEqual(s2.briefs_sent, 0)
+        self.assertEqual(len(popups), 1)
+        self.assertIn("Morning brief", popups[0][0])
+        self.assertIn("Call Priya", popups[0][1])
+
+        # Evening review at 20:30 -> fires once even if checked repeatedly
+        s3 = run_reminder_check(self.db, self.settings, now=datetime(2026, 12, 29, 21, 0, tzinfo=LOCAL_TZ), sender=fake_sender)
+        s4 = run_reminder_check(self.db, self.settings, now=datetime(2026, 12, 29, 21, 5, tzinfo=LOCAL_TZ), sender=fake_sender)
+        self.assertEqual(s3.briefs_sent, 1)
+        self.assertEqual(s4.briefs_sent, 0)
+        self.assertEqual(len(popups), 2)
+        self.assertIn("Evening review", popups[1][0])
+
+    def test_pending_carryover_never_auto_moves(self) -> None:
+        task = self.db.create_task(title="Old unfinished", due_date="2026-12-27")
+        run_reminder_check(self.db, self.settings, now=datetime(2026, 12, 29, 11, 0, tzinfo=LOCAL_TZ), sender=lambda *a, **k: NotifyResult(True))
+        pending = self.db.get_pending_past_tasks(date(2026, 12, 29))
         self.assertEqual(len(pending), 1)
-        # User chooses Move to today
-        self.db.set_instance(tid, date(2026, 12, 28), "skipped")
-        self.db.set_instance(tid, date(2026, 12, 29), "pending")
-        self.assertEqual(self.db.instance_status(tid, date(2026, 12, 28)),
-                         "skipped")
-        self.assertEqual(self.db.instance_status(tid, date(2026, 12, 29)),
-                         "pending")
-        # Nothing auto-moves: a checker run doesn't touch instances
-        before = self.db.instance_status(tid, date(2026, 12, 29))
-        run_checker(send_notification=self.sender, db_path=self.db.path)
-        self.assertEqual(self.db.instance_status(tid, date(2026, 12, 29)),
-                         before)
+        self.assertEqual(pending[0].task.due_date, "2026-12-27")
+
+        # Explicit user move to today
+        self.db.move_task_to_date(task.id, "2026-12-29")
+        self.assertEqual(len(self.db.get_pending_past_tasks(date(2026, 12, 29))), 0)
+        self.assertEqual(len(self.db.get_tasks_for_date("2026-12-29")), 1)
+
+    def test_template_apply_twice_does_not_duplicate(self) -> None:
+        tid = self.db.save_template(
+            name="Workday",
+            category="Workday",
+            items=[
+                {"title": "Standup", "start_time": "09:30", "task_type": "Meeting", "repeat_mode": "once"},
+                {"title": "Inbox zero", "start_time": "17:00", "task_type": "Task", "repeat_mode": "once"},
+            ],
+        )
+        res1 = self.db.apply_template(tid, target_date="2026-12-30")
+        self.assertEqual(len(res1.created_titles), 2)
+        self.assertEqual(len(res1.skipped_titles), 0)
+
+        res2 = self.db.apply_template(tid, target_date="2026-12-30")
+        self.assertEqual(len(res2.created_titles), 0)
+        self.assertEqual(len(res2.skipped_titles), 2)
+        self.assertEqual(len(self.db.get_tasks_for_date("2026-12-30")), 2)
+
+        # Weekdays mode applied twice also skips duplicates
+        tid_w = self.db.save_template(
+            name="Weekday Routine",
+            category="Workday",
+            items=[{"title": "Check logs", "start_time": "10:00", "task_type": "Task", "repeat_mode": "once"}],
+        )
+        rw1 = self.db.apply_template(tid_w, target_date="2026-12-28", weekdays_mode=True)
+        self.assertEqual(len(rw1.created_titles), 1)
+        rw2 = self.db.apply_template(tid_w, target_date="2026-12-29", weekdays_mode=True)
+        self.assertEqual(len(rw2.created_titles), 0)
+        self.assertEqual(len(rw2.skipped_titles), 1)
+
+    def test_evening_move_unfinished_to_tomorrow(self) -> None:
+        now_e = datetime(2026, 12, 29, 20, 45, tzinfo=LOCAL_TZ)
+        done_t = self.db.create_task(title="Done item", due_date="2026-12-29")
+        open_t = self.db.create_task(title="Open item", due_date="2026-12-29", reminder_mode=REMINDER_10M, start_time="17:00")
+        self.db.set_occurrence_done(done_t.id, "2026-12-29", done=True, now=now_e)
+
+        moved, _ = self.db.move_unfinished_to_tomorrow(now=now_e)
+        self.assertEqual(len(moved), 1)
+        self.assertEqual(moved[0].id, open_t.id)
+        self.assertEqual(moved[0].due_date, "2026-12-30")
+        self.assertEqual(len([o for o in self.db.get_tasks_for_date("2026-12-29") if o.is_open]), 0)
+        self.assertEqual(len(self.db.get_tasks_for_date("2026-12-30")), 1)
+
+    def test_settings_partial_save_merges_without_wiping(self) -> None:
+        self.settings.save_full(
+            {
+                "notifications_on": True,
+                "theme": "dark",
+                "morning_brief": {"on": True, "time": "08:00"},
+                "evening_brief": {"on": True, "time": "20:30"},
+            }
+        )
+        merged = self.settings.save_partial({"morning_brief": {"time": "07:15"}})
+        self.assertTrue(merged["notifications_on"])
+        self.assertEqual(merged["theme"], "dark")
+        self.assertTrue(merged["morning_brief"]["on"])
+        self.assertEqual(merged["morning_brief"]["time"], "07:15")
+        self.assertEqual(merged["evening_brief"]["time"], "20:30")
+
+    def test_backup_and_completed_history_and_schema_migration(self) -> None:
+        t = self.db.create_task(title="Finish taxes", due_date="2026-12-29", priority=PRIORITY_HIGH)
+        self.db.set_occurrence_done(t.id, "2026-12-29", done=True)
+
+        hist = self.db.get_completed_history(search="taxes")
+        self.assertEqual(len(hist), 1)
+
+        backup_dir = self.tmp_path / "backups"
+        db_bak, json_bak = self.db.backup_to_folder(backup_dir, settings_snapshot=self.settings.load())
+        self.assertTrue(db_bak.exists())
+        self.assertTrue(json_bak.exists())
+        exported = json.loads(json_bak.read_text(encoding="utf-8"))
+        self.assertEqual(len(exported["tasks"]), 1)
+
+        # Verify reopening same DB persists data across restarts
+        reopened = Database(self.db_path)
+        self.assertEqual(len(reopened.get_tasks_for_date("2026-12-29")), 1)
+        self.assertTrue(reopened.get_tasks_for_date("2026-12-29")[0].is_done)
+
+        # Verify migrating an older-schema SQLite DB without data loss
+        legacy_path = self.tmp_path / "legacy.db"
+        with closing(sqlite3.connect(str(legacy_path))) as c:
+            with c:
+                c.executescript(
+                    """
+                    CREATE TABLE tasks (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        title TEXT NOT NULL,
+                        notes TEXT NOT NULL DEFAULT '',
+                        due_date TEXT NOT NULL,
+                        start_time TEXT,
+                        priority TEXT NOT NULL DEFAULT 'normal',
+                        important INTEGER NOT NULL DEFAULT 0,
+                        task_type TEXT NOT NULL DEFAULT 'Task',
+                        call_person TEXT NOT NULL DEFAULT '',
+                        call_phone TEXT NOT NULL DEFAULT '',
+                        repeat_mode TEXT NOT NULL DEFAULT 'once',
+                        reminder_mode TEXT NOT NULL DEFAULT 'none',
+                        custom_minutes INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL,
+                        series_id TEXT
+                    );
+                    CREATE TABLE reminder_history (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        task_id INTEGER,
+                        occurrence_date TEXT,
+                        status TEXT NOT NULL,
+                        reason TEXT,
+                        fired_at TEXT NOT NULL
+                    );
+                    CREATE TABLE templates (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        name TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        tasks_json TEXT NOT NULL
+                    );
+                    CREATE TABLE brief_state (
+                        kind TEXT PRIMARY KEY,
+                        last_shown TEXT NOT NULL
+                    );
+                    CREATE TABLE briefs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        kind TEXT NOT NULL,
+                        shown_at TEXT NOT NULL,
+                        content_json TEXT NOT NULL
+                    );
+                    INSERT INTO tasks (title, due_date, created_at) VALUES ('Legacy task', '2026-12-29', '2026-12-29T09:00:00+05:30');
+                    INSERT INTO reminder_history (task_id, occurrence_date, status, reason, fired_at) VALUES (NULL, NULL, 'Sent', '', '2026-12-29 10:13:11');
+                    INSERT INTO brief_state (kind, last_shown) VALUES ('morning', '2026-12-29');
+                    INSERT INTO briefs (kind, shown_at, content_json) VALUES ('morning', '2026-12-29 10:13:11', '{"title":"Old"}');
+                    """
+                )
+        migrated = Database(legacy_path)
+        occs = migrated.get_tasks_for_date("2026-12-29")
+        self.assertEqual(len(occs), 1)
+        self.assertEqual(occs[0].task.title, "Legacy task")
+        self.assertEqual(len(migrated.get_reminder_history()), 1)
+        run_reminder_check(migrated, self.settings, now=datetime(2026, 12, 29, 11, 0, tzinfo=LOCAL_TZ), sender=lambda *a, **k: NotifyResult(True))
 
 
-class TemplateTests(unittest.TestCase):
-    def setUp(self):
-        self.db = make_db()
+class CLICheckerAndGuiSmokeTests(TempEnvMixin, unittest.TestCase):
+    def test_headless_checker_cli_avoids_pyside6_and_persists(self) -> None:
+        self.settings.save_full(
+            {
+                "notifications_on": False,
+                "morning_brief": {"on": False, "time": "08:00"},
+                "evening_brief": {"on": False, "time": "20:30"},
+            }
+        )
+        self.db.create_task(
+            title="CLI check task",
+            due_date="2020-01-01",
+            start_time="09:00",
+            reminder_mode=REMINDER_AT_START,
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; from my_day.main import main; "
+                    f"rc = main(['--check-reminders', '--db', {str(self.db_path)!r}, '--config-dir', {str(self.config_dir)!r}]); "
+                    "assert 'PySide6' not in sys.modules, 'Headless checker must not import PySide6'; "
+                    "sys.exit(rc)"
+                ),
+            ],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("skipped=1", proc.stdout)
 
-    def tearDown(self):
-        self.db.close()
+    def test_pyside6_gui_starts_creates_db_and_survives_restart(self) -> None:
+        env = dict(os.environ)
+        env["QT_QPA_PLATFORM"] = "offscreen"
+        script = f"""
+import os, sys
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+from datetime import timedelta
+from PySide6.QtWidgets import QApplication
+from my_day.db import Database
+from my_day.dialogs import (
+    ApplyTemplateDialog,
+    QuickAddPreviewDialog,
+    SettingsDialog,
+    TaskEditorDialog,
+    TemplateEditorDialog,
+)
+from my_day.quick_add import parse_quick_add
+from my_day.settings import SettingsStore
+from my_day.app import MyDayMainWindow
+from my_day.timeutil import now_local, today_local
+from my_day.widgets import build_app_stylesheet
 
-    def test_apply_twice_no_duplicate(self):
-        from my_day.templates import add_template, apply_template
-        add_template(self.db, "Workday", __import__("json").dumps([
-            {"title": "Standup", "start_time": "09:00",
-             "repeat_mode": "once", "reminder_mode": "none",
-             "task_type": "Meeting", "offset_days": 0}]))
-        today = date.today()
-        r1 = apply_template(self.db, self.db.list_templates()[0], today)
-        self.assertEqual(r1["applied"], 1)
-        r2 = apply_template(self.db, self.db.list_templates()[0], today)
-        self.assertEqual(r2["applied"], 0)
-        self.assertEqual(r2["skipped"], ["Standup"])
+assert "background-color:" in build_app_stylesheet("light")
+assert "background-color:" in build_app_stylesheet("dark")
 
+app = QApplication([])
+db = Database({str(self.db_path)!r})
+st = SettingsStore({str(self.settings_path)!r})
+win = MyDayMainWindow(db, st)
+assert win.windowTitle() == "My Day"
+assert len(win.tab_buttons) == 4
+assert [b.text() for b in win.tab_buttons] == ["Today", "Calendar", "Daily tasks", "Completed"]
+assert not any("QtWebEngine" in m for m in sys.modules), "QtWebEngine must never be imported"
 
-class SettingsMergeTests(unittest.TestCase):
-    def setUp(self):
-        self.db = make_db()
+today_d = today_local()
+# Past pending task, today call task with reminder, completed task, and sample day
+db.create_task(title="Past pending", due_date=today_d - timedelta(days=1))
+call_t = db.create_task(
+    title="Call Ramesh",
+    due_date=today_d,
+    start_time="00:01",
+    important=True,
+    task_type="Call",
+    call_person="Ramesh",
+    call_phone="+91-98000-00001",
+    reminder_mode="at_start",
+)
+db.create_task(title="Persisted GUI task", due_date=today_d, start_time="15:00")
+db.set_occurrence_done(call_t.id, today_d, done=False)
+db.load_sample_day(now=now_local())
+win.refresh_all()
 
-    def tearDown(self):
-        self.db.close()
+# Instantiate all dialogs cleanly without runtime errors
+ed = TaskEditorDialog(default_date=today_d.isoformat(), parent=win)
+assert ed.values()["due_date"] == today_d.isoformat()
+ed.close()
 
-    def test_partial_save_merges(self):
-        self.db.update_settings({"notifications_on": False})
-        s = self.db.load_settings()
-        self.assertFalse(s["notifications_on"])
-        self.assertIn("morning_brief", s)
-        self.db.update_settings({"morning_brief": {"on": False}})
-        s = self.db.load_settings()
-        self.assertFalse(s["notifications_on"])
-        self.assertFalse(s["morning_brief"]["on"])
-        self.assertEqual(s["evening_brief"]["on"], True)
+qa_good = QuickAddPreviewDialog(parse_quick_add("Call someone tomorrow 11 AM remind 10 min before"), parent=win)
+assert qa_good.save_btn.isEnabled()
+qa_good.close()
+
+qa_bad = QuickAddPreviewDialog(parse_quick_add("tomorrow 11 AM"), parent=win)
+assert not qa_bad.save_btn.isEnabled()
+qa_bad.close()
+
+sd = SettingsDialog(db, st, theme_name="dark", parent=win)
+assert "Fedora screen notifications" in sd.settings_list.item(0).text()
+sd.close()
+
+te = TemplateEditorDialog(parent=win)
+te.close()
+
+at = ApplyTemplateDialog(db, default_date=today_d.isoformat(), parent=win)
+at.close()
+
+for i in (1, 2, 3, 0):
+    win.switch_tab(i)
+win.close()
+
+# Simulate restart with fresh DB & window
+db2 = Database({str(self.db_path)!r})
+win2 = MyDayMainWindow(db2, st)
+assert any(o.task.title == "Persisted GUI task" for o in db2.get_tasks_for_date(today_d))
+win2.close()
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=str(PROJECT_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertTrue(self.db_path.exists())
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(verbosity=2)

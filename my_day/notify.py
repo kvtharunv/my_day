@@ -1,30 +1,65 @@
-"""notify-send wrapper - the only external command My Day calls."""
+"""Desktop notification sender wrapping Fedora's notify-send."""
+
 from __future__ import annotations
 
 import subprocess
-from typing import Tuple
+from dataclasses import dataclass
 
-APP_NAME = "My Day"
+from .constants import APP_NAME
 
 
-def send(title: str, body: str, app_name: str = APP_NAME) -> Tuple[bool, str]:
-    """Send one Fedora popup via notify-send.
+@dataclass(frozen=True)
+class NotifyResult:
+    """Outcome of a desktop notification attempt."""
 
-    Returns (ok, error_message). Never raises - callers decide what to do
-    with a failure (record it as Failed in reminder history).
-    """
+    success: bool
+    error: str = ""
+
+
+def send_desktop_notification(
+    title: str,
+    body: str,
+    *,
+    urgency: str = "normal",
+    app_name: str = APP_NAME,
+    icon: str = "appointment-soon",
+    runner=subprocess.run,
+) -> NotifyResult:
+    """Send one desktop popup via notify-send and return explicit success/error."""
+    clean_title = (title or APP_NAME).strip()
+    clean_body = (body or "").strip()
+    level = urgency if urgency in ("low", "normal", "critical") else "normal"
+
+    cmd = [
+        "notify-send",
+        "--app-name",
+        app_name,
+        "--urgency",
+        level,
+        "--icon",
+        icon,
+        clean_title,
+        clean_body,
+    ]
     try:
-        subprocess.run(
-            ["notify-send", "-a", app_name, title, body],
-            check=True,
+        proc = runner(
+            cmd,
             capture_output=True,
-            timeout=15,
+            text=True,
+            timeout=5,
+            check=False,
         )
-        return True, ""
     except FileNotFoundError:
-        return False, "notify-send not installed"
-    except subprocess.CalledProcessError as exc:
-        err = exc.stderr.decode("utf-8", "replace").strip() if exc.stderr else str(exc)
-        return False, f"notify-send exited {exc.returncode}: {err}"
-    except Exception as exc:  # pragma: no cover - defensive
-        return False, f"notify-send error: {exc}"
+        return NotifyResult(False, "notify-send executable not found")
+    except subprocess.TimeoutExpired:
+        return NotifyResult(False, "notify-send timed out")
+    except Exception as exc:  # pragma: no cover - defensive safe message
+        return NotifyResult(False, f"notify-send error: {type(exc).__name__}")
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+        # Keep error message single-line and safe for DB storage/display
+        safe_err = " ".join(err.splitlines())[:240]
+        return NotifyResult(False, safe_err or f"notify-send exited {proc.returncode}")
+
+    return NotifyResult(True, "")

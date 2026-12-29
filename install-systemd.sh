@@ -1,36 +1,39 @@
 #!/bin/sh
-# Install My Day systemd --user unit files.
-# This ONLY copies the files and reloads systemd - it does NOT enable the timer.
-# Run the enable command yourself (see below).
-set -e
+set -eu
 
-USER_DIR="$HOME/.config/systemd/user"
-mkdir -p "$USER_DIR"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+BIN_DIR="$HOME/.local/bin"
+APP_DIR="$HOME/.local/share/applications"
+UNIT_DIR="$HOME/.config/systemd/user"
 
-cp "$(dirname "$0")/my-day-reminders.service" "$USER_DIR/"
-cp "$(dirname "$0")/my-day-reminders.timer" "$USER_DIR/"
+mkdir -p "$BIN_DIR" "$APP_DIR" "$UNIT_DIR"
+
+cp "$SCRIPT_DIR/.local-bin-my-day" "$BIN_DIR/my-day"
+chmod +x "$BIN_DIR/my-day"
+
+cp "$SCRIPT_DIR/my-day.desktop" "$APP_DIR/my-day.desktop"
+cp "$SCRIPT_DIR/my-day-reminders.service" "$UNIT_DIR/my-day-reminders.service"
+cp "$SCRIPT_DIR/my-day-reminders.timer" "$UNIT_DIR/my-day-reminders.timer"
 
 systemctl --user daemon-reload
 
-echo "systemd user unit files installed in $USER_DIR"
-echo ""
-echo "Exact commands to enable / check / disable the reminder timer:"
-echo ""
-echo "  Enable and start (runs the checker every minute):"
-echo "    systemctl --user enable --now my-day-reminders.timer"
-echo ""
-echo "  Check status:"
-echo "    systemctl --user status my-day-reminders.timer"
-echo "    systemctl --user list-timers my-day-reminders.timer"
-echo "    journalctl --user -u my-day-reminders.service -n 20"
-echo ""
-echo "  Fully disable and stop:"
-echo "    systemctl --user disable --now my-day-reminders.timer"
-echo "    systemctl --user reset-failed my-day-reminders.service (if needed)"
-echo ""
-echo "  Remove the unit files entirely:"
-echo "    rm -f $USER_DIR/my-day-reminders.service $USER_DIR/my-day-reminders.timer"
-echo "    systemctl --user daemon-reload"
-echo ""
-echo "The checker is headless (no window, no display) and uses notify-send."
-echo "It is light: one short SQLite query per minute."
+cat <<'EOF'
+Installed My Day launcher, desktop entry, and systemd user units:
+  - ~/.local/bin/my-day
+  - ~/.local/share/applications/my-day.desktop
+  - ~/.config/systemd/user/my-day-reminders.service
+  - ~/.config/systemd/user/my-day-reminders.timer
+
+The timer has NOT been enabled automatically.
+
+Enable and start the reminder timer:
+  systemctl --user enable --now my-day-reminders.timer
+
+Check timer and checker status:
+  systemctl --user status my-day-reminders.timer
+  systemctl --user list-timers my-day-reminders.timer
+  journalctl --user -u my-day-reminders.service -n 20 --no-pager
+
+Fully disable and stop the reminder timer:
+  systemctl --user disable --now my-day-reminders.timer
+EOF

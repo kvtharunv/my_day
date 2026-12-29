@@ -3,6 +3,9 @@
 .local/share/my-day/my-day.db-wal
 .local/share/my-day/my-day.db-shm
 .config/my-day/settings.json
+*.db
+*.db-wal
+*.db-shm
 
 # Python
 __pycache__/

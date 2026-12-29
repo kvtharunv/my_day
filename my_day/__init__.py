@@ -1,2 +1,4 @@
-"""My Day - local to-do app for Fedora (PySide6 + SQLite)."""
+"""My Day — Local-only to-do and screen-reminder app for Fedora."""
+
 __version__ = "1.0.0"
+APP_NAME = "My Day"

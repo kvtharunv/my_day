@@ -1,12 +1,11 @@
 [Unit]
-Description=My Day reminder checker (headless)
+Description=My Day headless reminder and daily brief checker
 After=graphical-session.target
 
 [Service]
 Type=oneshot
 ExecStart=/home/tom/.local/bin/my-day --check-reminders
-# No network access needed; keep it confined to the user session.
-PrivateNetwork=yes
-
-[Install]
-WantedBy=graphical-session.target
+PassEnvironment=DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR WAYLAND_DISPLAY DISPLAY
+Environment=PYTHONUNBUFFERED=1
+StandardOutput=journal
+StandardError=journal

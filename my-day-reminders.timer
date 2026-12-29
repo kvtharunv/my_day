@@ -1,14 +1,11 @@
 [Unit]
-Description=Run My Day reminder checker every minute
+Description=Run My Day reminder checker every 1 minute
 
 [Timer]
-# Every minute, aligned to the minute
-OnCalendar=*-*-* *:*:00
-AccuracySec=1s
-# If the laptop was off, run missed reminders on first login
-Persistent=true
-# Don't stack up if the machine was off for days; one catch-up run is enough.
-RandomizedDelaySec=0
+OnActiveSec=10s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=my-day-reminders.service
 
 [Install]
 WantedBy=timers.target
