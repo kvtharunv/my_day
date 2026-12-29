@@ -1,0 +1,14 @@
+[Unit]
+Description=Run My Day reminder checker every minute
+
+[Timer]
+# Every minute, aligned to the minute
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+# If the laptop was off, run missed reminders on first login
+Persistent=true
+# Don't stack up if the machine was off for days; one catch-up run is enough.
+RandomizedDelaySec=0
+
+[Install]
+WantedBy=timers.target

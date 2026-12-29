@@ -1,0 +1,12 @@
+[Unit]
+Description=My Day reminder checker (headless)
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/home/tom/.local/bin/my-day --check-reminders
+# No network access needed; keep it confined to the user session.
+PrivateNetwork=yes
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=My Day
+GenericName=To-do list
+Comment=Local to-do app with screen reminders (Fedora)
+Exec=/home/tom/.local/bin/my-day
+Icon=org.gnome.Todo
+Terminal=false
+Type=Application
+Categories=Office;TaskManagement;GTK;
+StartupNotify=true
+Keywords=todo;tasks;reminder;calendar;

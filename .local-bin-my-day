@@ -1,0 +1,5 @@
+#!/bin/sh
+# ~/.local/bin/my-day  (install with: cp .local-bin-my-day ~/.local/bin/my-day && chmod +x ~/.local/bin/my-day)
+SCRIPT_DIR="/home/tom/Projects/my-day"
+export PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}"
+exec python3 -m my_day "$@"
