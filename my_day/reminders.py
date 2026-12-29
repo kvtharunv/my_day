@@ -1,20 +1,26 @@
-"""Headless and in-app reminder engine, snooze/dismiss, and morning/evening briefs."""
+"""Headless and in-app reminder engine, Ask-Next choices, and morning/evening briefs."""
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from .constants import (
     APP_NAME,
-    IMPORTANT_REPEAT_MINUTES,
     PRIORITY_RANK,
-    REMINDER_NONE,
+    REMINDER_BEHAVIOR_ASK_NEXT,
+    REMINDER_BEHAVIOR_ONE_TIME,
+    REMINDER_STATUS_CANCELLED,
+    REMINDER_STATUS_DONE,
+    REMINDER_STATUS_REMOVED,
+    REMINDER_STATUS_WAITING,
+    REMINDER_STATUS_WAITING_CHOICE,
     REPEAT_ONCE,
     TYPE_CALL,
 )
-from .db import Database, TaskOccurrence, TaskRecord, occurs_on
+from .db import Database, ReminderRecord, TaskOccurrence
 from .notify import NotifyResult, send_desktop_notification
 from .settings import SettingsStore
 from .timeutil import (
@@ -22,7 +28,6 @@ from .timeutil import (
     format_iso_local,
     format_time_12h,
     now_local,
-    parse_date,
     parse_iso_local,
     parse_time_hhmm,
     today_local,
@@ -36,100 +41,46 @@ class ReminderCheckSummary:
     sent: int = 0
     skipped: int = 0
     failed: int = 0
+    removed_one_time: int = 0
+    waiting_choice: int = 0
     briefs_sent: int = 0
     briefs_skipped: int = 0
     briefs_failed: int = 0
 
 
-@dataclass
-class ActiveReminderCard:
-    """Data rendered in an in-app screen-reminder card on the Today page."""
-
-    task: TaskRecord
-    occurrence_date: str
-    fire_at: str
-    snoozed_until: str | None
-    fired_count: int
-    is_due_or_active: bool
-
-
-def _format_notification_body(task: TaskRecord) -> str:
-    time_part = format_time_12h(task.start_time) if task.start_time else "No time set"
-    if task.task_type == TYPE_CALL:
-        if task.call_person:
-            return f"Call {task.call_person} ({time_part})" if task.start_time else f"Call {task.call_person}"
-        return f"Call ({time_part})" if task.start_time else "Call"
-    return f"{time_part} ({task.due_date})" if not task.start_time else f"{time_part}"
+def _format_reminder_popup_body(rem: ReminderRecord) -> str:
+    fire_dt = parse_iso_local(rem.fire_at)
+    time_txt = fire_dt.strftime("%I:%M %p").lstrip("0") if fire_dt else ""
+    parts: list[str] = []
+    if rem.call_person:
+        call_line = f"Call {rem.call_person}"
+        if rem.call_phone:
+            call_line += f" ({rem.call_phone})"
+        parts.append(call_line)
+    if time_txt:
+        parts.append(f"{rem.fire_at[:10]} · {time_txt}")
+    if rem.behavior == REMINDER_BEHAVIOR_ASK_NEXT:
+        parts.append("Open My Day to set the next reminder (or click Done / Snooze 10 min).")
+    return " — ".join(parts) if parts else "My Day reminder"
 
 
-def _candidate_occurrences_for_reminders(db: Database, now_dt: datetime) -> list[TaskOccurrence]:
-    today_d = now_dt.date()
-    today_str = today_d.isoformat()
-    lookahead_dates = [today_d + timedelta(days=offset) for offset in (0, 1, 2)]
-    lookahead_end_str = lookahead_dates[-1].isoformat()
-
-    with db.connect() as conn:
-        tasks = [
-            db._row_to_task(r)
-            for r in conn.execute(
-                """
-                SELECT * FROM tasks
-                WHERE reminder_mode != 'none'
-                  AND due_date <= ?
-                """,
-                (lookahead_end_str,),
-            ).fetchall()
-        ]
-        inst_rows = conn.execute("SELECT task_id, occurrence_date, status, completed_at FROM task_instances").fetchall()
-        existing_states = conn.execute(
-            "SELECT task_id, occurrence_date FROM reminder_state WHERE dismissed = 0"
-        ).fetchall()
-
-    inst_map = {(int(r["task_id"]), r["occurrence_date"]): r for r in inst_rows}
-    seen_pairs: set[tuple[int, str]] = set()
-    result: list[TaskOccurrence] = []
-
-    def add_pair(task: TaskRecord, occ_str: str) -> None:
-        key = (task.id, occ_str)
-        if key in seen_pairs:
-            return
-        seen_pairs.add(key)
-        inst = inst_map.get(key)
-        status = inst["status"] if inst else "open"
-        if status in ("done", "skipped"):
-            return
-        result.append(TaskOccurrence(task=task, occurrence_date=occ_str, status="open"))
-
-    task_by_id = {t.id: t for t in tasks}
-    for st_row in existing_states:
-        t = task_by_id.get(int(st_row["task_id"]))
-        if t is not None:
-            add_pair(t, st_row["occurrence_date"])
-
-    for task in tasks:
-        if task.repeat_mode == REPEAT_ONCE:
-            if task.due_date <= lookahead_end_str:
-                add_pair(task, task.due_date)
-        else:
-            for d in lookahead_dates:
-                if occurs_on(task, d):
-                    add_pair(task, d.isoformat())
-
-    # Sort deterministically by date then task id
-    result.sort(key=lambda o: (o.occurrence_date, o.task.id))
-    return result
-
-
-def _recent_identical_skip(conn, task_id: int | None, occ_date: str | None, reason: str, now_dt: datetime) -> bool:
-    if task_id is None:
-        return False
+def _recent_identical_skip(
+    conn,
+    task_id: int | None,
+    occ_date: str | None,
+    title: str,
+    reason: str,
+    now_dt: datetime,
+) -> bool:
     row = conn.execute(
         """
         SELECT status, reason, fired_at FROM reminder_history
-        WHERE task_id = ? AND COALESCE(occurrence_date, '') = ?
+        WHERE COALESCE(task_id, -1) = ?
+          AND COALESCE(occurrence_date, '') = ?
+          AND title = ?
         ORDER BY id DESC LIMIT 1
         """,
-        (task_id, occ_date or ""),
+        (task_id if task_id is not None else -1, occ_date or "", title),
     ).fetchone()
     if row is None or row["status"] != "Skipped" or row["reason"] != reason:
         return False
@@ -146,116 +97,170 @@ def run_reminder_check(
     now: datetime | None = None,
     sender: Callable[..., NotifyResult] = send_desktop_notification,
 ) -> ReminderCheckSummary:
-    """Evaluate all due task reminders and daily briefs, firing notify-send with dedupe."""
+    """Evaluate all due reminders and daily briefs, firing notify-send with dedupe."""
     now_dt = now_local(now)
+    now_iso = format_iso_local(now_dt)
     settings = settings_store.load()
     notifications_on = bool(settings.get("notifications_on", True))
     summary = ReminderCheckSummary()
 
-    candidates = _candidate_occurrences_for_reminders(db, now_dt)
+    # Keep task-linked reminders synced for active non-paused tasks
+    db.ensure_upcoming_task_reminders(now=now_dt)
 
-    for occ in candidates:
-        task = occ.task
-        occ_date = occ.occurrence_date
+    due_candidates = [
+        r
+        for r in db.list_active_reminders()
+        if r.status == REMINDER_STATUS_WAITING
+        and (dt := parse_iso_local(r.fire_at)) is not None
+        and now_dt >= dt
+    ]
 
+    for rem in due_candidates:
         with db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            inst_row = conn.execute(
-                "SELECT status FROM task_instances WHERE task_id = ? AND occurrence_date = ?",
-                (task.id, occ_date),
-            ).fetchone()
-            if inst_row and inst_row["status"] in ("done", "skipped"):
+            row = conn.execute("SELECT * FROM reminders WHERE id = ?", (rem.id,)).fetchone()
+            if row is None or row["status"] != REMINDER_STATUS_WAITING:
                 conn.rollback()
                 continue
+            current = db._row_to_reminder(row)
 
-            state = db.ensure_occurrence_reminder_state(conn, task, occ_date)
-            if state is None or int(state["dismissed"]) != 0:
-                conn.rollback()
-                continue
+            # Verify linked task isn't paused, done, or skipped
+            if current.task_id is not None:
+                t_row = conn.execute("SELECT is_paused FROM tasks WHERE id = ?", (current.task_id,)).fetchone()
+                inst_row = (
+                    conn.execute(
+                        "SELECT status FROM task_instances WHERE task_id = ? AND occurrence_date = ?",
+                        (current.task_id, current.occurrence_date),
+                    ).fetchone()
+                    if current.occurrence_date
+                    else None
+                )
+                if t_row is None or int(t_row["is_paused"]) == 1 or (inst_row and inst_row["status"] in ("done", "skipped")):
+                    reason = (
+                        "Task paused"
+                        if t_row and int(t_row["is_paused"]) == 1
+                        else "Task already completed or skipped"
+                    )
+                    conn.execute(
+                        "UPDATE reminders SET status = ?, completed_at = ?, updated_at = ? WHERE id = ?",
+                        (REMINDER_STATUS_CANCELLED, now_iso, now_iso, current.id),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO reminder_history (
+                            task_id, occurrence_date, title, status, reason, channel, fired_at
+                        ) VALUES (?, ?, ?, 'Cancelled', ?, 'app', ?)
+                        """,
+                        (current.task_id, current.occurrence_date, current.title, reason, now_iso),
+                    )
+                    conn.commit()
+                    continue
 
-            fire_dt = parse_iso_local(state["fire_at"])
-            if fire_dt is None or now_dt < fire_dt:
-                conn.rollback()
-                continue
-
-            fired_count = int(state["fired_count"] or 0)
-            snoozed_until = state["snoozed_until"]
-            snooze_seq = int(state["snooze_seq"] or 0)
-            generation = int(state["generation"] or 1)
-
-            # Normal task fires once per initial trigger or snooze trigger
-            if not task.important and fired_count > 0 and not snoozed_until:
-                conn.rollback()
-                continue
-
-            dedupe_key = f"rem:{task.id}:{occ_date}:g{generation}:s{snooze_seq}:n{fired_count}"
-            already = conn.execute(
-                "SELECT 1 FROM reminder_keys WHERE key = ?",
-                (dedupe_key,),
-            ).fetchone()
-            if already is not None:
-                conn.rollback()
+            dedupe_key = f"rem2:{current.id}:s{current.step_seq}"
+            if conn.execute("SELECT 1 FROM reminder_keys WHERE key = ?", (dedupe_key,)).fetchone():
+                conn.commit()
                 continue
 
             if not notifications_on:
                 reason = "Fedora screen notifications are turned OFF"
-                if not _recent_identical_skip(conn, task.id, occ_date, reason, now_dt):
+                if not _recent_identical_skip(
+                    conn,
+                    current.task_id,
+                    current.occurrence_date,
+                    current.title,
+                    reason,
+                    now_dt,
+                ):
                     conn.execute(
                         """
                         INSERT INTO reminder_history (
                             task_id, occurrence_date, title, status, reason, channel, fired_at
                         ) VALUES (?, ?, ?, 'Skipped', ?, 'notify-send', ?)
                         """,
-                        (task.id, occ_date, task.title, reason, format_iso_local(now_dt)),
+                        (current.task_id, current.occurrence_date, current.title, reason, now_iso),
                     )
                     summary.skipped += 1
                 conn.commit()
                 continue
 
-            # Claim dedupe key before invoking external notify-send
             conn.execute(
                 "INSERT INTO reminder_keys (key, fired_at) VALUES (?, ?)",
-                (dedupe_key, format_iso_local(now_dt)),
+                (dedupe_key, now_iso),
             )
             conn.commit()
 
-        # Send outside write lock
-        urgency = "critical" if task.important else "normal"
-        body = _format_notification_body(task)
-        res = sender(task.title, body, urgency=urgency, app_name=APP_NAME)
+        # Invoke notify-send outside the SQLite write lock
+        urgency = "critical" if current.important else "normal"
+        body = _format_reminder_popup_body(current)
+        popup_actions = (
+            [("done", "Done"), ("snooze_10m", "Snooze 10 min")]
+            if current.behavior == REMINDER_BEHAVIOR_ASK_NEXT
+            else None
+        )
+        res = sender(
+            current.title,
+            body,
+            urgency=urgency,
+            app_name=APP_NAME,
+            actions=popup_actions,
+            popup_watch_db=db.db_path,
+            popup_reminder_id=current.id,
+            popup_step_seq=current.step_seq,
+        )
 
         with db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if res.success:
-                new_fired_count = fired_count + 1
-                next_fire_iso = state["fire_at"]
-                if task.important:
-                    next_fire_iso = format_iso_local(now_dt + timedelta(minutes=IMPORTANT_REPEAT_MINUTES))
-                conn.execute(
-                    """
-                    UPDATE reminder_state
-                    SET fire_at = ?, snoozed_until = NULL, fired_count = ?, last_fired_at = ?
-                    WHERE task_id = ? AND occurrence_date = ?
-                    """,
-                    (
-                        next_fire_iso,
-                        new_fired_count,
-                        format_iso_local(now_dt),
-                        task.id,
-                        occ_date,
-                    ),
-                )
                 conn.execute(
                     """
                     INSERT INTO reminder_history (
                         task_id, occurrence_date, title, status, reason, channel, fired_at
                     ) VALUES (?, ?, ?, 'Sent', '', 'notify-send', ?)
                     """,
-                    (task.id, occ_date, task.title, format_iso_local(now_dt)),
+                    (current.task_id, current.occurrence_date, current.title, now_iso),
                 )
                 summary.sent += 1
+
+                if current.behavior == REMINDER_BEHAVIOR_ONE_TIME:
+                    conn.execute(
+                        """
+                        UPDATE reminders
+                        SET status = ?, fired_count = fired_count + 1,
+                            last_fired_at = ?, completed_at = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (REMINDER_STATUS_REMOVED, now_iso, now_iso, now_iso, current.id),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO reminder_history (
+                            task_id, occurrence_date, title, status, reason, channel, fired_at
+                        ) VALUES (?, ?, ?, 'Removed after one-time reminder', 'One-time reminder fired once and removed', 'app', ?)
+                        """,
+                        (current.task_id, current.occurrence_date, current.title, now_iso),
+                    )
+                    summary.removed_one_time += 1
+                else:
+                    # Option B: stay in Reminders list as Waiting for next-reminder choice; do NOT auto-repeat
+                    conn.execute(
+                        """
+                        UPDATE reminders
+                        SET status = ?, fired_count = fired_count + 1,
+                            last_fired_at = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (REMINDER_STATUS_WAITING_CHOICE, now_iso, now_iso, current.id),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO reminder_history (
+                            task_id, occurrence_date, title, status, reason, channel, fired_at
+                        ) VALUES (?, ?, ?, 'Waiting for next-reminder choice', 'Awaiting next reminder time or Done', 'app', ?)
+                        """,
+                        (current.task_id, current.occurrence_date, current.title, now_iso),
+                    )
+                    summary.waiting_choice += 1
             else:
-                # Release claim so a later fixed attempt can still deliver, and record Failed!
                 conn.execute("DELETE FROM reminder_keys WHERE key = ?", (dedupe_key,))
                 conn.execute(
                     """
@@ -264,11 +269,11 @@ def run_reminder_check(
                     ) VALUES (?, ?, ?, 'Failed', ?, 'notify-send', ?)
                     """,
                     (
-                        task.id,
-                        occ_date,
-                        task.title,
+                        current.task_id,
+                        current.occurrence_date,
+                        current.title,
                         res.error or "notify-send failed",
-                        format_iso_local(now_dt),
+                        now_iso,
                     ),
                 )
                 summary.failed += 1
@@ -288,128 +293,128 @@ def run_reminder_check(
     return summary
 
 
-def snooze_reminder(
+def schedule_next_reminder(
     db: Database,
-    task_id: int,
-    occurrence_date: str,
-    choice: str | int,
+    reminder_id: int,
+    choice: str,
     *,
+    custom_dt: datetime | None = None,
+    expected_step_seq: int | None = None,
+    source: str = "app",
     now: datetime | None = None,
-) -> datetime:
-    """Snooze an occurrence's reminder separately from the task's date/time."""
+) -> datetime | None:
+    """Schedule the next single popup for an Ask-next reminder."""
     now_dt = now_local(now)
-    occ_str = parse_date(occurrence_date).isoformat()
+    now_iso = format_iso_local(now_dt)
 
-    if choice == "10m" or choice == 10:
-        target_dt = now_dt + timedelta(minutes=10)
-    elif choice == "1h" or choice == 60:
-        target_dt = now_dt + timedelta(hours=1)
-    elif choice == "tomorrow":
-        tmrw = now_dt.date() + timedelta(days=1)
-        target_dt = combine_local(tmrw, "09:00")
-    elif isinstance(choice, int):
-        target_dt = now_dt + timedelta(minutes=max(1, choice))
-    else:
-        raise ValueError(f"Unsupported snooze choice: {choice!r}")
-
-    target_iso = format_iso_local(target_dt)
     with db.connect() as conn:
-        task_row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        if task_row is None:
-            raise ValueError(f"Task {task_id} not found")
-        task = db._row_to_task(task_row)
-        state = conn.execute(
-            "SELECT * FROM reminder_state WHERE task_id = ? AND occurrence_date = ?",
-            (task_id, occ_str),
-        ).fetchone()
-        if state is None:
-            base_dt = compute_reminder_fire_at(
-                occ_str,
-                task.start_time,
-                task.reminder_mode,
-                task.custom_minutes,
-                task.reminder_custom_at,
-            ) or now_dt
-            conn.execute(
-                """
-                INSERT INTO reminder_state (
-                    task_id, occurrence_date, fire_at, base_fire_at,
-                    snoozed_until, dismissed, fired_count, last_fired_at,
-                    snooze_seq, generation
-                ) VALUES (?, ?, ?, ?, ?, 0, 0, NULL, 1, 1)
-                """,
-                (task_id, occ_str, target_iso, format_iso_local(base_dt), target_iso),
-            )
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM reminders WHERE id = ?", (reminder_id,)).fetchone()
+        if row is None:
+            conn.rollback()
+            return None
+        rem = db._row_to_reminder(row)
+        if rem.status not in (REMINDER_STATUS_WAITING, REMINDER_STATUS_WAITING_CHOICE):
+            conn.rollback()
+            return None
+        if expected_step_seq is not None and rem.step_seq != expected_step_seq:
+            conn.rollback()
+            return None
+
+        if choice == "10m":
+            target_dt = now_dt + timedelta(minutes=10)
+        elif choice == "1h":
+            target_dt = now_dt + timedelta(hours=1)
+        elif choice == "tomorrow_same_time":
+            prev_dt = parse_iso_local(rem.fire_at) or parse_iso_local(rem.base_fire_at) or now_dt
+            tmrw = now_dt.date() + timedelta(days=1)
+            target_dt = combine_local(tmrw, prev_dt.time().replace(second=0, microsecond=0))
+        elif choice == "custom":
+            if custom_dt is None:
+                raise ValueError("custom_dt is required when choice == 'custom'")
+            target_dt = now_local(custom_dt)
         else:
-            conn.execute(
-                """
-                UPDATE reminder_state
-                SET fire_at = ?, snoozed_until = ?, dismissed = 0,
-                    snooze_seq = snooze_seq + 1
-                WHERE task_id = ? AND occurrence_date = ?
-                """,
-                (target_iso, target_iso, task_id, occ_str),
-            )
+            raise ValueError(f"Unsupported next-reminder choice: {choice!r}")
+
+        target_iso = format_iso_local(target_dt)
+        conn.execute(
+            """
+            UPDATE reminders
+            SET status = ?, fire_at = ?, step_seq = step_seq + 1, updated_at = ?
+            WHERE id = ?
+            """,
+            (REMINDER_STATUS_WAITING, target_iso, now_iso, reminder_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO reminder_history (
+                task_id, occurrence_date, title, status, reason, channel, fired_at
+            ) VALUES (?, ?, ?, 'Next reminder set', ?, ?, ?)
+            """,
+            (
+                rem.task_id,
+                rem.occurrence_date,
+                rem.title,
+                f"Next reminder at {target_dt.strftime('%Y-%m-%d %H:%M')} ({source})",
+                source,
+                now_iso,
+            ),
+        )
+        conn.commit()
     return target_dt
 
 
-def dismiss_reminder(db: Database, task_id: int, occurrence_date: str) -> None:
-    """Dismiss a reminder for this occurrence so it stops repeating without deleting the task."""
-    occ_str = parse_date(occurrence_date).isoformat()
-    with db.connect() as conn:
-        state = conn.execute(
-            "SELECT 1 FROM reminder_state WHERE task_id = ? AND occurrence_date = ?",
-            (task_id, occ_str),
-        ).fetchone()
-        if state is not None:
-            conn.execute(
-                "UPDATE reminder_state SET dismissed = 1, snoozed_until = NULL WHERE task_id = ? AND occurrence_date = ?",
-                (task_id, occ_str),
-            )
-        else:
-            task_row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            if task_row is not None:
-                now_iso = format_iso_local(now_local())
-                conn.execute(
-                    """
-                    INSERT INTO reminder_state (
-                        task_id, occurrence_date, fire_at, base_fire_at,
-                        snoozed_until, dismissed, fired_count, last_fired_at,
-                        snooze_seq, generation
-                    ) VALUES (?, ?, ?, ?, NULL, 1, 0, NULL, 0, 1)
-                    """,
-                    (task_id, occ_str, now_iso, now_iso),
-                )
-
-
-def get_active_reminder_cards(db: Database, *, now: datetime | None = None) -> list[ActiveReminderCard]:
-    """Return due or already-fired un-dismissed open reminders to display as in-app cards."""
+def mark_reminder_done(
+    db: Database,
+    reminder_id: int,
+    *,
+    expected_step_seq: int | None = None,
+    source: str = "app",
+    now: datetime | None = None,
+) -> bool:
+    """Mark a reminder Done (removes from active Reminders list and records history)."""
     now_dt = now_local(now)
-    candidates = _candidate_occurrences_for_reminders(db, now_dt)
-    cards: list[ActiveReminderCard] = []
+    now_iso = format_iso_local(now_dt)
 
     with db.connect() as conn:
-        for occ in candidates:
-            state = db.ensure_occurrence_reminder_state(conn, occ.task, occ.occurrence_date)
-            if state is None or int(state["dismissed"]) != 0:
-                continue
-            fire_dt = parse_iso_local(state["fire_at"])
-            fired_count = int(state["fired_count"] or 0)
-            is_due = fire_dt is not None and now_dt >= fire_dt
-            # Show card when due right now OR already fired and waiting for user Done/Snooze/Dismiss
-            if is_due or fired_count > 0:
-                cards.append(
-                    ActiveReminderCard(
-                        task=occ.task,
-                        occurrence_date=occ.occurrence_date,
-                        fire_at=state["fire_at"],
-                        snoozed_until=state["snoozed_until"],
-                        fired_count=fired_count,
-                        is_due_or_active=True,
-                    )
-                )
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM reminders WHERE id = ?", (reminder_id,)).fetchone()
+        if row is None:
+            conn.rollback()
+            return False
+        rem = db._row_to_reminder(row)
+        if rem.status not in (REMINDER_STATUS_WAITING, REMINDER_STATUS_WAITING_CHOICE):
+            conn.rollback()
+            return False
+        if expected_step_seq is not None and rem.step_seq != expected_step_seq:
+            conn.rollback()
+            return False
+
+        conn.execute(
+            """
+            UPDATE reminders
+            SET status = ?, completed_at = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (REMINDER_STATUS_DONE, now_iso, now_iso, reminder_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO reminder_history (
+                task_id, occurrence_date, title, status, reason, channel, fired_at
+            ) VALUES (?, ?, ?, 'Done', ?, ?, ?)
+            """,
+            (
+                rem.task_id,
+                rem.occurrence_date,
+                rem.title,
+                f"Marked Done ({source})",
+                source,
+                now_iso,
+            ),
+        )
         conn.commit()
-    return cards
+    return True
 
 
 def _pick_top_focus(today_occs: list[TaskOccurrence], pending_occs: list[TaskOccurrence]) -> dict[str, Any] | None:
@@ -420,7 +425,6 @@ def _pick_top_focus(today_occs: list[TaskOccurrence], pending_occs: list[TaskOcc
 
     def rank(occ: TaskOccurrence) -> tuple:
         t = occ.task
-        # Important first -> earliest start_time among important -> highest priority -> earliest start_time
         return (
             0 if t.important else 1,
             -PRIORITY_RANK.get(t.priority, 2),
@@ -443,10 +447,11 @@ def _pick_top_focus(today_occs: list[TaskOccurrence], pending_occs: list[TaskOcc
 
 
 def build_morning_brief(db: Database, *, now: datetime | None = None) -> dict[str, Any]:
-    """Compute today's Morning Brief metrics from current DB state."""
+    """Compute today's Morning Brief metrics, including reminders waiting for next-reminder choice."""
     today_d = today_local(now)
     today_occs = db.get_tasks_for_date(today_d)
     pending_occs = db.get_pending_past_tasks(today_d)
+    waiting_reminders = db.list_waiting_choice_reminders()
 
     scheduled_today = [o for o in today_occs if not o.is_skipped]
     open_today = [o for o in scheduled_today if o.is_open]
@@ -458,10 +463,16 @@ def build_morning_brief(db: Database, *, now: datetime | None = None) -> dict[st
         t_part = f" at {format_time_12h(focus['time'])}" if focus["time"] else ""
         focus_line = f"{focus['title']}{t_part}"
 
+    waiting_part = ""
+    if waiting_reminders:
+        names = ", ".join(r.title for r in waiting_reminders[:3])
+        extra = f" (+{len(waiting_reminders) - 3} more)" if len(waiting_reminders) > 3 else ""
+        waiting_part = f" · {len(waiting_reminders)} reminder(s) waiting for choice ({names}{extra})"
+
     body = (
         f"{len(open_today)} open task(s) today ({len(scheduled_today)} total) · "
-        f"{len(calls_today)} call(s) · {len(pending_occs)} pending from before. "
-        f"Top focus: {focus_line}."
+        f"{len(calls_today)} call(s) · {len(pending_occs)} pending from before"
+        f"{waiting_part}. Top focus: {focus_line}."
     )
     return {
         "title": "My Day — Morning brief",
@@ -470,27 +481,38 @@ def build_morning_brief(db: Database, *, now: datetime | None = None) -> dict[st
         "tasks_today_open": len(open_today),
         "calls_today": len(calls_today),
         "pending_past": len(pending_occs),
+        "waiting_reminders_count": len(waiting_reminders),
+        "waiting_reminder_titles": [r.title for r in waiting_reminders],
         "focus": focus,
         "body": body,
     }
 
 
 def build_evening_review(db: Database, *, now: datetime | None = None) -> dict[str, Any]:
-    """Compute today's Evening Review metrics from current DB state."""
+    """Compute today's Evening Review metrics with normal vs daily breakdown."""
     today_d = today_local(now)
     today_occs = db.get_tasks_for_date(today_d)
     scheduled = [o for o in today_occs if not o.is_skipped]
-    completed = [o for o in scheduled if o.is_done]
+    normal_all = [o for o in scheduled if o.task.repeat_mode == REPEAT_ONCE]
+    daily_all = [o for o in scheduled if o.task.repeat_mode != REPEAT_ONCE]
+    normal_done = [o for o in normal_all if o.is_done]
+    daily_done = [o for o in daily_all if o.is_done]
+    completed = normal_done + daily_done
     unfinished = [o for o in scheduled if o.is_open]
     unfinished_once = [o for o in unfinished if o.task.repeat_mode == REPEAT_ONCE]
 
-    progress_text = f"{len(completed)} of {len(scheduled)} completed today"
+    progress_text = (
+        f"{len(completed)} of {len(scheduled)} done "
+        f"({len(normal_done)} normal, {len(daily_done)} daily)"
+    )
     body = f"{progress_text}. {len(unfinished)} unfinished ({len(unfinished_once)} one-time movable to tomorrow)."
     return {
         "title": "My Day — Evening review",
         "date": today_d.isoformat(),
         "completed_count": len(completed),
         "total_count": len(scheduled),
+        "normal_done_count": len(normal_done),
+        "daily_done_count": len(daily_done),
         "progress_text": progress_text,
         "completed_titles": [o.task.title for o in completed],
         "unfinished_count": len(unfinished),
@@ -509,8 +531,6 @@ def evaluate_briefs(
     now: datetime | None = None,
 ) -> dict[str, int]:
     """Ensure today's morning/evening briefs trigger at most once per day (with missed-run catchup)."""
-    import json
-
     now_dt = now_local(now)
     today_str = now_dt.date().isoformat()
     notifications_on = bool(settings.get("notifications_on", True))
@@ -564,7 +584,6 @@ def evaluate_briefs(
                     (kind, today_str, popup_sent_date),
                 )
             else:
-                # Keep today's in-app brief card fresh with latest progress/tasks
                 latest_brief = conn.execute(
                     "SELECT id FROM briefs WHERE kind = ? AND brief_date = ? ORDER BY id DESC LIMIT 1",
                     (kind, today_str),

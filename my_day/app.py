@@ -5,39 +5,41 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMainWindow,
     QMessageBox,
     QPushButton,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
-    QMainWindow,
 )
 
-from .constants import APP_NAME, REPEAT_ONCE
+from .constants import APP_NAME, REPEAT_DAILY, REPEAT_ONCE
 from .db import Database
 from .dialogs import (
     ApplyTemplateDialog,
+    CustomDateTimeDialog,
     QuickAddPreviewDialog,
+    ReminderEditorDialog,
     SettingsDialog,
     TaskEditorDialog,
 )
-from .pages import CalendarPage, CompletedPage, DailyTasksPage, TodayPage
+from .pages import CalendarPage, CompletedPage, DailyTasksPage, RemindersPage, TodayPage
 from .quick_add import parse_quick_add
-from .reminders import dismiss_reminder, snooze_reminder
+from .reminders import mark_reminder_done, schedule_next_reminder
 from .settings import SettingsStore
-from .timeutil import format_date_header, now_local, today_local
+from .timeutil import format_date_header, now_local, parse_iso_local, today_local
 from .widgets import build_app_stylesheet, resolve_theme_name
 
 
 class MyDayMainWindow(QMainWindow):
-    """Top-level window with header, stacked views, and 4 approved bottom tabs."""
+    """Top-level window with header, stacked views, and 5 approved bottom tabs."""
 
     def __init__(
         self,
@@ -50,7 +52,7 @@ class MyDayMainWindow(QMainWindow):
         self.db = db
         self.settings_store = settings_store
         self.setWindowTitle(APP_NAME)
-        self.resize(1120, 740)
+        self.resize(1140, 760)
 
         central = QWidget(self)
         self.setCentralWidget(central)
@@ -58,12 +60,12 @@ class MyDayMainWindow(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # HEADER: "My Day", today's date, notification state pill, Settings, "+ Add task"
+        # HEADER
         header = QFrame(central)
         header.setObjectName("HeaderBar")
         hl = QHBoxLayout(header)
         hl.setContentsMargins(16, 10, 16, 10)
-        hl.setSpacing(12)
+        hl.setSpacing(10)
 
         title_col = QVBoxLayout()
         title_col.setSpacing(2)
@@ -84,6 +86,10 @@ class MyDayMainWindow(QMainWindow):
         settings_btn.clicked.connect(self.open_settings)
         hl.addWidget(settings_btn)
 
+        add_rem_btn = QPushButton("+ Add reminder", header)
+        add_rem_btn.clicked.connect(self.open_add_reminder)
+        hl.addWidget(add_rem_btn)
+
         add_btn = QPushButton("+ Add task", header)
         add_btn.setObjectName("PrimaryBtn")
         add_btn.clicked.connect(lambda: self.open_add_task(today_local().isoformat()))
@@ -91,34 +97,37 @@ class MyDayMainWindow(QMainWindow):
 
         root.addWidget(header)
 
-        # STACKED PAGES
+        # STACKED PAGES: Today | Calendar | Daily Tasks | Reminders | Completed
         self.stack = QStackedWidget(central)
         self.today_page = TodayPage(db, settings_store, parent=self.stack)
         self.calendar_page = CalendarPage(db, parent=self.stack)
         self.daily_page = DailyTasksPage(db, parent=self.stack)
+        self.reminders_page = RemindersPage(db, parent=self.stack)
         self.completed_page = CompletedPage(db, settings_store, parent=self.stack)
 
         self.stack.addWidget(self.today_page)
         self.stack.addWidget(self.calendar_page)
         self.stack.addWidget(self.daily_page)
+        self.stack.addWidget(self.reminders_page)
         self.stack.addWidget(self.completed_page)
         root.addWidget(self.stack, 1)
 
-        # BOTTOM TABS: Today | Calendar | Daily tasks | Completed
+        # BOTTOM TABS: Today | Calendar | Daily Tasks | Reminders | Completed
         bottom = QFrame(central)
         bottom.setObjectName("BottomTabBar")
         bl = QHBoxLayout(bottom)
         bl.setContentsMargins(16, 8, 16, 8)
-        bl.setSpacing(8)
+        bl.setSpacing(6)
         bl.addStretch(1)
 
         self.tab_group = QButtonGroup(self)
         self.tab_buttons: list[QPushButton] = []
-        for idx, label in enumerate(("Today", "Calendar", "Daily tasks", "Completed")):
+        self._base_tab_labels = ("Today", "Calendar", "Daily Tasks", "Reminders", "Completed")
+        for idx, label in enumerate(self._base_tab_labels):
             btn = QPushButton(label, bottom)
             btn.setObjectName("TabBtn")
             btn.setCheckable(True)
-            btn.setMinimumWidth(120)
+            btn.setMinimumWidth(112)
             btn.clicked.connect(lambda _=False, i=idx: self.switch_tab(i))
             self.tab_group.addButton(btn, idx)
             self.tab_buttons.append(btn)
@@ -127,39 +136,49 @@ class MyDayMainWindow(QMainWindow):
         bl.addStretch(1)
         root.addWidget(bottom)
 
-        # Connect page signals
+        # Connect TodayPage
         self.today_page.quickAddRequested.connect(self.handle_quick_add)
         self.today_page.addTaskOnDate.connect(self.open_add_task)
         self.today_page.editTask.connect(self.open_edit_task)
         self.today_page.deleteTask.connect(self.handle_delete_task)
         self.today_page.skipTask.connect(self.handle_skip_task)
         self.today_page.toggleTaskDone.connect(self.handle_toggle_done)
-        self.today_page.snoozeReminder.connect(self.handle_snooze)
-        self.today_page.dismissReminder.connect(self.handle_dismiss)
         self.today_page.movePendingTo.connect(self.handle_move_pending)
         self.today_page.moveUnfinishedTomorrow.connect(self.handle_move_unfinished_tomorrow)
         self.today_page.applyTemplateOnDate.connect(self.open_apply_template)
         self.today_page.loadSampleDay.connect(self.handle_load_sample_day)
+        self.today_page.reminderScheduleChoice.connect(self.handle_reminder_next_choice)
+        self.today_page.reminderDone.connect(self.handle_reminder_done)
 
+        # Connect CalendarPage
         self.calendar_page.addTaskOnDate.connect(self.open_add_task)
         self.calendar_page.editTask.connect(self.open_edit_task)
         self.calendar_page.deleteTask.connect(self.handle_delete_task)
         self.calendar_page.skipTask.connect(self.handle_skip_task)
         self.calendar_page.toggleTaskDone.connect(self.handle_toggle_done)
-        self.calendar_page.snoozeReminder.connect(self.handle_snooze)
         self.calendar_page.applyTemplateOnDate.connect(self.open_apply_template)
 
+        # Connect DailyTasksPage
         self.daily_page.addDailyTask.connect(
-            lambda: self.open_add_task(today_local().isoformat(), preset_repeat="daily")
+            lambda: self.open_add_task(today_local().isoformat(), preset_repeat=REPEAT_DAILY, daily_only=True)
         )
         self.daily_page.editTask.connect(self.open_edit_task)
-        self.daily_page.deleteSeriesOrDay.connect(self.handle_delete_task)
-        self.daily_page.skipToday.connect(self.handle_skip_task)
+        self.daily_page.deleteSeries.connect(self.handle_delete_series_only)
+        self.daily_page.togglePaused.connect(self.handle_toggle_paused)
+        self.daily_page.toggleDoneToday.connect(self.handle_toggle_done)
         self.daily_page.dataChanged.connect(self.refresh_all)
 
+        # Connect RemindersPage
+        self.reminders_page.addReminderClicked.connect(self.open_add_reminder)
+        self.reminders_page.editReminderClicked.connect(self.open_edit_reminder)
+        self.reminders_page.deleteReminderClicked.connect(self.handle_delete_reminder)
+        self.reminders_page.scheduleChoiceClicked.connect(self.handle_reminder_next_choice)
+        self.reminders_page.doneClicked.connect(self.handle_reminder_done)
+
+        # Connect CompletedPage
         self.completed_page.undoComplete.connect(lambda tid, d: self.handle_toggle_done(tid, d, False))
 
-        # Periodic sync with external --check-reminders updates
+        # Periodic sync with external --check-reminders / --popup-watch updates
         self._last_db_mtime = self._current_db_mtime()
         self.sync_timer = QTimer(self)
         self.sync_timer.setInterval(15_000)
@@ -193,9 +212,6 @@ class MyDayMainWindow(QMainWindow):
         if app is not None:
             app.setStyleSheet(build_app_stylesheet(theme_name))
         self.current_theme = theme_name
-
-        notif_on = bool(settings.get("notifications_on", True))
-        self.notif_badge_btn.setText(f"🔔 Notifications: {'ON' if notif_on else 'OFF'}")
         self.refresh_all()
 
     def refresh_all(self) -> None:
@@ -205,15 +221,30 @@ class MyDayMainWindow(QMainWindow):
         self.notif_badge_btn.setText(f"🔔 Notifications: {'ON' if notif_on else 'OFF'}")
         self.date_lbl.setText(format_date_header(today_local()))
 
+        waiting_cnt = len(self.db.list_waiting_choice_reminders())
+        self.tab_buttons[3].setText(f"Reminders ({waiting_cnt})" if waiting_cnt > 0 else "Reminders")
+
         self.today_page.refresh(theme)
         self.calendar_page.refresh(theme)
         self.daily_page.refresh(theme)
+        self.reminders_page.refresh(theme)
         self.completed_page.refresh(theme)
 
-    # ---------------------------------------------------------------- Actions
-    def open_add_task(self, target_date: str, *, preset_repeat: str | None = None) -> None:
+    # ------------------------------------------------------------ Task Actions
+    def open_add_task(
+        self,
+        target_date: str,
+        *,
+        preset_repeat: str | None = None,
+        daily_only: bool = False,
+    ) -> None:
         init = {"repeat_mode": preset_repeat} if preset_repeat else None
-        dlg = TaskEditorDialog(initial_data=init, default_date=target_date, parent=self)
+        dlg = TaskEditorDialog(
+            initial_data=init,
+            default_date=target_date,
+            daily_only=daily_only,
+            parent=self,
+        )
         if dlg.exec() == TaskEditorDialog.DialogCode.Accepted:
             self.db.create_task(**dlg.values(), now=now_local())
             self.refresh_all()
@@ -222,7 +253,11 @@ class MyDayMainWindow(QMainWindow):
         task = self.db.get_task(task_id)
         if task is None:
             return
-        dlg = TaskEditorDialog(task=task, parent=self)
+        dlg = TaskEditorDialog(
+            task=task,
+            daily_only=(task.repeat_mode != REPEAT_ONCE),
+            parent=self,
+        )
         if dlg.exec() == TaskEditorDialog.DialogCode.Accepted:
             self.db.update_task(task_id, **dlg.values(), now=now_local())
             self.refresh_all()
@@ -239,6 +274,10 @@ class MyDayMainWindow(QMainWindow):
         self.db.set_occurrence_done(task_id, occ_date, done=done, now=now_local())
         self.refresh_all()
 
+    def handle_toggle_paused(self, task_id: int, paused: bool) -> None:
+        self.db.set_task_paused(task_id, paused, now=now_local())
+        self.refresh_all()
+
     def handle_skip_task(self, task_id: int, occ_date: str) -> None:
         task = self.db.get_task(task_id)
         if task is None:
@@ -252,10 +291,16 @@ class MyDayMainWindow(QMainWindow):
         box.exec()
         clicked = box.clickedButton()
         if clicked == only_day:
-            self.db.skip_occurrence(task_id, occ_date)
+            self.db.skip_occurrence(task_id, occ_date, now=now_local())
             self.refresh_all()
         elif clicked == whole_series:
             self._confirm_delete_whole_task(task_id, task.title)
+
+    def handle_delete_series_only(self, task_id: int) -> None:
+        task = self.db.get_task(task_id)
+        if task is None:
+            return
+        self._confirm_delete_whole_task(task_id, task.title)
 
     def handle_delete_task(self, task_id: int, occ_date: str) -> None:
         task = self.db.get_task(task_id)
@@ -268,11 +313,10 @@ class MyDayMainWindow(QMainWindow):
                 f"Delete '{task.title}'? This cannot be undone.",
             )
             if ans == QMessageBox.StandardButton.Yes:
-                self.db.delete_task(task_id)
+                self.db.delete_task(task_id, now=now_local())
                 self.refresh_all()
             return
 
-        # Repeating task: offer Only this day vs Whole series
         box = QMessageBox(self)
         box.setWindowTitle("Delete Repeating Task")
         box.setText(f"'{task.title}' is a repeating task. Delete only {occ_date} or the whole series?")
@@ -282,7 +326,7 @@ class MyDayMainWindow(QMainWindow):
         box.exec()
         clicked = box.clickedButton()
         if clicked == only_day:
-            self.db.skip_occurrence(task_id, occ_date)
+            self.db.skip_occurrence(task_id, occ_date, now=now_local())
             self.refresh_all()
         elif clicked == whole_series:
             self._confirm_delete_whole_task(task_id, task.title)
@@ -294,21 +338,8 @@ class MyDayMainWindow(QMainWindow):
             f"Delete the entire repeating series '{title}'?",
         )
         if ans == QMessageBox.StandardButton.Yes:
-            self.db.delete_task(task_id)
+            self.db.delete_task(task_id, now=now_local())
             self.refresh_all()
-
-    def handle_snooze(self, task_id: int, occ_date: str, choice: str) -> None:
-        target_dt = snooze_reminder(self.db, task_id, occ_date, choice, now=now_local())
-        self.refresh_all()
-        QMessageBox.information(
-            self,
-            "Reminder Snoozed",
-            f"Reminder snoozed until {target_dt.strftime('%Y-%m-%d %I:%M %p')}.",
-        )
-
-    def handle_dismiss(self, task_id: int, occ_date: str) -> None:
-        dismiss_reminder(self.db, task_id, occ_date)
-        self.refresh_all()
 
     def handle_move_pending(self, task_id: int, target_date: str) -> None:
         self.db.move_task_to_date(task_id, target_date, now=now_local())
@@ -347,6 +378,60 @@ class MyDayMainWindow(QMainWindow):
             "Sample Day",
             f"Added {added} sample task(s)." if added else "Sample tasks already loaded.",
         )
+
+    # -------------------------------------------------------- Reminder Actions
+    def open_add_reminder(self) -> None:
+        dlg = ReminderEditorDialog(parent=self)
+        if dlg.exec() == ReminderEditorDialog.DialogCode.Accepted:
+            self.db.create_reminder(**dlg.values(), now=now_local())
+            self.refresh_all()
+
+    def open_edit_reminder(self, reminder_id: int) -> None:
+        rem = self.db.get_reminder(reminder_id)
+        if rem is None:
+            return
+        dlg = ReminderEditorDialog(reminder=rem, parent=self)
+        if dlg.exec() == ReminderEditorDialog.DialogCode.Accepted:
+            self.db.update_reminder(reminder_id, **dlg.values(), now=now_local())
+            self.refresh_all()
+
+    def handle_delete_reminder(self, reminder_id: int) -> None:
+        rem = self.db.get_reminder(reminder_id)
+        if rem is None:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Delete Reminder",
+            f"Delete reminder '{rem.title}'?",
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self.db.delete_reminder(reminder_id, now=now_local())
+            self.refresh_all()
+
+    def handle_reminder_next_choice(self, reminder_id: int, choice: str) -> None:
+        rem = self.db.get_reminder(reminder_id)
+        if rem is None:
+            return
+        custom_dt = None
+        if choice == "custom":
+            init_dt = parse_iso_local(rem.fire_at)
+            cdlg = CustomDateTimeDialog(title=rem.title, initial_dt=init_dt, parent=self)
+            if cdlg.exec() != CustomDateTimeDialog.DialogCode.Accepted:
+                return
+            custom_dt = cdlg.chosen_datetime()
+        schedule_next_reminder(
+            self.db,
+            reminder_id,
+            choice,
+            custom_dt=custom_dt,
+            source="app",
+            now=now_local(),
+        )
+        self.refresh_all()
+
+    def handle_reminder_done(self, reminder_id: int) -> None:
+        mark_reminder_done(self.db, reminder_id, source="app", now=now_local())
+        self.refresh_all()
 
     def open_settings(self) -> None:
         dlg = SettingsDialog(

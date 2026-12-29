@@ -1,4 +1,4 @@
-"""CLI entrypoint for My Day (GUI and lightweight headless --check-reminders)."""
+"""CLI entrypoint for My Day (GUI, headless --check-reminders, and --popup-watch)."""
 
 from __future__ import annotations
 
@@ -7,9 +7,10 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .constants import get_db_path, get_settings_path
+from .constants import APP_NAME, get_db_path, get_settings_path
 from .db import Database
-from .reminders import run_reminder_check
+from .notify import run_popup_watch
+from .reminders import mark_reminder_done, run_reminder_check, schedule_next_reminder
 from .settings import SettingsStore
 
 
@@ -23,6 +24,20 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run headless reminder & brief check once and send Fedora notify-send popups",
     )
+    parser.add_argument(
+        "--popup-watch",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument("--reminder-id", type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--step-seq", type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument("--title", type=str, default=APP_NAME, help=argparse.SUPPRESS)
+    parser.add_argument("--body", type=str, default="", help=argparse.SUPPRESS)
+    parser.add_argument("--urgency", type=str, default="normal", help=argparse.SUPPRESS)
+    parser.add_argument("--app-name", type=str, default=APP_NAME, help=argparse.SUPPRESS)
+    parser.add_argument("--icon", type=str, default="appointment-soon", help=argparse.SUPPRESS)
+    parser.add_argument("--action", action="append", default=[], help=argparse.SUPPRESS)
+    parser.add_argument("--status-file", type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument(
         "--db",
         type=Path,
@@ -51,6 +66,36 @@ def main(argv: list[str] | None = None) -> int:
         if args.config_dir is not None
         else get_settings_path()
     )
+
+    if args.popup_watch:
+        # Headless non-blocking popup action watcher: strictly avoids importing PySide6
+        chosen = run_popup_watch(
+            title=args.title,
+            body=args.body,
+            urgency=args.urgency,
+            app_name=args.app_name,
+            icon=args.icon,
+            actions=args.action,
+            status_file=args.status_file,
+        )
+        if args.reminder_id is not None and chosen in ("done", "snooze_10m"):
+            db = Database(db_path)
+            if chosen == "done":
+                mark_reminder_done(
+                    db,
+                    args.reminder_id,
+                    expected_step_seq=args.step_seq,
+                    source="popup",
+                )
+            elif chosen == "snooze_10m":
+                schedule_next_reminder(
+                    db,
+                    args.reminder_id,
+                    "10m",
+                    expected_step_seq=args.step_seq,
+                    source="popup",
+                )
+        return 0
 
     if args.check_reminders:
         # Headless path: strictly avoids importing PySide6 to keep memory tiny

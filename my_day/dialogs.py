@@ -1,12 +1,13 @@
-"""Dialogs for Task editing, Quick-Add preview, Routine templates, and Settings/History/Backup."""
+"""Dialogs for Task editing, Standalone Reminders, Custom Next-Reminder, Quick-Add preview, Templates, and Settings."""
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from PySide6.QtCore import QDate, Qt, QTime, Signal
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDateEdit,
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -23,6 +25,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QRadioButton,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -43,27 +46,231 @@ from .constants import (
     REMINDER_1D,
     REMINDER_1H,
     REMINDER_AT_START,
+    REMINDER_BEHAVIOR_ASK_NEXT,
+    REMINDER_BEHAVIOR_ONE_TIME,
     REMINDER_CUSTOM,
     REMINDER_LABELS,
     REMINDER_MODES,
     REMINDER_NONE,
+    REPEAT_DAILY,
     REPEAT_LABELS,
     REPEAT_MODES,
     REPEAT_ONCE,
+    REPEATING_MODES,
     TASK_TYPES,
     TEMPLATE_CATEGORIES,
     TYPE_CALL,
     TYPE_TASK,
 )
-from .db import Database, TaskRecord
+from .db import Database, ReminderRecord, TaskRecord
 from .notify import send_desktop_notification
 from .quick_add import QuickAddParseResult, format_reminder_preview
 from .settings import SettingsStore
-from .timeutil import format_iso_local, now_local, parse_date, parse_iso_local, parse_time_hhmm, today_local
+from .timeutil import (
+    LOCAL_TZ,
+    combine_local,
+    format_iso_local,
+    now_local,
+    parse_date,
+    parse_iso_local,
+    parse_time_hhmm,
+    today_local,
+)
+
+
+class ReminderBehaviorGroup(QGroupBox):
+    """Two explicit radio choices for reminder behavior (no hidden default)."""
+
+    selectionChanged = Signal()
+
+    def __init__(self, initial_behavior: str | None = None, parent: QWidget | None = None) -> None:
+        super().__init__("After this reminder pops up (required choice)", parent)
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+
+        self.group = QButtonGroup(self)
+        self.group.setExclusive(True)
+
+        self.rb_one_time = QRadioButton("A) Remind only one time", self)
+        self.rb_one_time.setStyleSheet("font-weight: 700; font-size: 13px;")
+        desc_a = QLabel(
+            "Pop up once at the set time, then automatically remove from active Reminders and "
+            "record in history. Never pops up again (even if Important).",
+            self,
+        )
+        desc_a.setObjectName("MutedLabel")
+        desc_a.setWordWrap(True)
+        desc_a.setContentsMargins(24, 0, 0, 4)
+
+        self.rb_ask_next = QRadioButton("B) Ask me for the next reminder", self)
+        self.rb_ask_next.setStyleSheet("font-weight: 700; font-size: 13px;")
+        desc_b = QLabel(
+            "Pop up at the set time, then ask 'Next reminder when?' (10 min / 1 hour / "
+            "Tomorrow same time / Custom / Done). Stays waiting without repeating until you choose.",
+            self,
+        )
+        desc_b.setObjectName("MutedLabel")
+        desc_b.setWordWrap(True)
+        desc_b.setContentsMargins(24, 0, 0, 0)
+
+        self.group.addButton(self.rb_one_time)
+        self.group.addButton(self.rb_ask_next)
+        self.rb_one_time.toggled.connect(self.selectionChanged.emit)
+        self.rb_ask_next.toggled.connect(self.selectionChanged.emit)
+
+        layout.addWidget(self.rb_one_time)
+        layout.addWidget(desc_a)
+        layout.addWidget(self.rb_ask_next)
+        layout.addWidget(desc_b)
+
+        if initial_behavior == REMINDER_BEHAVIOR_ONE_TIME:
+            self.rb_one_time.setChecked(True)
+        elif initial_behavior == REMINDER_BEHAVIOR_ASK_NEXT:
+            self.rb_ask_next.setChecked(True)
+
+    def selected_behavior(self) -> str | None:
+        if self.rb_one_time.isChecked():
+            return REMINDER_BEHAVIOR_ONE_TIME
+        if self.rb_ask_next.isChecked():
+            return REMINDER_BEHAVIOR_ASK_NEXT
+        return None
+
+
+class ReminderEditorDialog(QDialog):
+    """Create or edit a standalone reminder (no task required) with A/B behavior choice."""
+
+    def __init__(
+        self,
+        *,
+        reminder: ReminderRecord | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Edit Reminder" if reminder else "Add Reminder")
+        self.setMinimumWidth(480)
+
+        root = QVBoxLayout(self)
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        self.title_edit = QLineEdit(reminder.title if reminder else "", self)
+        self.title_edit.setPlaceholderText("What should My Day remind you about?")
+        form.addRow("Title *", self.title_edit)
+
+        self.person_edit = QLineEdit(reminder.call_person if reminder else "", self)
+        self.person_edit.setPlaceholderText("Optional person name (for Call reminders)")
+        form.addRow("Call person", self.person_edit)
+
+        self.phone_edit = QLineEdit(reminder.call_phone if reminder else "", self)
+        self.phone_edit.setPlaceholderText("Optional phone number")
+        form.addRow("Call phone", self.phone_edit)
+
+        default_dt = (
+            parse_iso_local(reminder.fire_at)
+            if reminder is not None
+            else (now_local() + timedelta(minutes=10))
+        )
+        assert default_dt is not None
+
+        self.date_edit = QDateEdit(self)
+        self.date_edit.setCalendarPopup(True)
+        self.date_edit.setDisplayFormat("yyyy-MM-dd")
+        self.date_edit.setDate(QDate(default_dt.year, default_dt.month, default_dt.day))
+        form.addRow("Date *", self.date_edit)
+
+        self.time_edit = QTimeEdit(self)
+        self.time_edit.setDisplayFormat("HH:mm (hh:mm AP)")
+        self.time_edit.setTime(QTime(default_dt.hour, default_dt.minute))
+        form.addRow("Time *", self.time_edit)
+
+        self.important_cb = QCheckBox("★ Important (urgent popup style)", self)
+        self.important_cb.setChecked(reminder.important if reminder else False)
+        form.addRow("", self.important_cb)
+
+        root.addLayout(form)
+
+        # Explicitly ask A vs B with NO hidden default on brand-new reminders
+        init_beh = reminder.behavior if reminder is not None else None
+        self.behavior_group = ReminderBehaviorGroup(initial_behavior=init_beh, parent=self)
+        root.addWidget(self.behavior_group)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
+            self,
+        )
+        buttons.accepted.connect(self._validate_and_accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    def _validate_and_accept(self) -> None:
+        if not self.title_edit.text().strip():
+            QMessageBox.warning(self, "Missing Title", "Please enter a reminder title.")
+            return
+        if self.behavior_group.selected_behavior() is None:
+            QMessageBox.warning(
+                self,
+                "Choose Reminder Behavior",
+                "Please choose Option A (Remind only one time) or Option B (Ask me for the next reminder).",
+            )
+            return
+        self.accept()
+
+    def values(self) -> dict[str, Any]:
+        qd = self.date_edit.date()
+        qt = self.time_edit.time()
+        fire_dt = datetime(qd.year(), qd.month(), qd.day(), qt.hour(), qt.minute(), 0, tzinfo=LOCAL_TZ)
+        return {
+            "title": self.title_edit.text().strip(),
+            "call_person": self.person_edit.text().strip(),
+            "call_phone": self.phone_edit.text().strip(),
+            "fire_at": fire_dt,
+            "important": self.important_cb.isChecked(),
+            "behavior": self.behavior_group.selected_behavior() or REMINDER_BEHAVIOR_ONE_TIME,
+        }
+
+
+class CustomDateTimeDialog(QDialog):
+    """Pick custom date & time for an Ask-next reminder."""
+
+    def __init__(self, *, title: str, initial_dt: datetime | None = None, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Custom Next Reminder")
+        self.setMinimumWidth(340)
+
+        dt = initial_dt or (now_local() + timedelta(minutes=30))
+        root = QVBoxLayout(self)
+        root.addWidget(QLabel(f"Set next reminder for: <b>{title}</b>", self))
+
+        form = QFormLayout()
+        self.date_edit = QDateEdit(self)
+        self.date_edit.setCalendarPopup(True)
+        self.date_edit.setDisplayFormat("yyyy-MM-dd")
+        self.date_edit.setDate(QDate(dt.year, dt.month, dt.day))
+
+        self.time_edit = QTimeEdit(self)
+        self.time_edit.setDisplayFormat("HH:mm (hh:mm AP)")
+        self.time_edit.setTime(QTime(dt.hour, dt.minute))
+
+        form.addRow("Date", self.date_edit)
+        form.addRow("Time", self.time_edit)
+        root.addLayout(form)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            self,
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    def chosen_datetime(self) -> datetime:
+        qd = self.date_edit.date()
+        qt = self.time_edit.time()
+        return datetime(qd.year(), qd.month(), qd.day(), qt.hour(), qt.minute(), 0, tzinfo=LOCAL_TZ)
 
 
 class TaskEditorDialog(QDialog):
-    """Create or edit a task with optional time, call details, repeat, and separate reminder."""
+    """Create or edit a task with optional time, call details, repeat, and A/B reminder."""
 
     def __init__(
         self,
@@ -71,11 +278,17 @@ class TaskEditorDialog(QDialog):
         task: TaskRecord | None = None,
         initial_data: dict[str, Any] | None = None,
         default_date: str | None = None,
+        daily_only: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Edit Task" if task else "Add Task")
-        self.setMinimumWidth(460)
+        self.daily_only = daily_only
+        self.setWindowTitle(
+            ("Edit Daily Task" if daily_only else "Edit Task")
+            if task
+            else ("Add Daily Task" if daily_only else "Add Task")
+        )
+        self.setMinimumWidth(480)
 
         data = initial_data or {}
         root = QVBoxLayout(self)
@@ -87,7 +300,7 @@ class TaskEditorDialog(QDialog):
         form.addRow("Title *", self.title_edit)
 
         self.notes_edit = QTextEdit(self)
-        self.notes_edit.setMaximumHeight(76)
+        self.notes_edit.setMaximumHeight(68)
         self.notes_edit.setPlaceholderText("Optional notes...")
         self.notes_edit.setPlainText(task.notes if task else str(data.get("notes", "")))
         form.addRow("Notes", self.notes_edit)
@@ -102,9 +315,8 @@ class TaskEditorDialog(QDialog):
         )
         d = parse_date(init_date)
         self.date_edit.setDate(QDate(d.year, d.month, d.day))
-        form.addRow("Date", self.date_edit)
+        form.addRow("Start / due date" if daily_only else "Date", self.date_edit)
 
-        # Optional start time
         time_row = QHBoxLayout()
         init_time = task.start_time if task else data.get("start_time")
         self.has_time_cb = QCheckBox("Set start time", self)
@@ -123,7 +335,6 @@ class TaskEditorDialog(QDialog):
         time_row.addWidget(self.time_edit, 1)
         form.addRow("Time", time_row)
 
-        # Type & Call fields
         self.type_combo = QComboBox(self)
         for tt in TASK_TYPES:
             self.type_combo.addItem(tt, tt)
@@ -153,7 +364,6 @@ class TaskEditorDialog(QDialog):
         self.type_combo.currentIndexChanged.connect(self._sync_call_visibility)
         self._sync_call_visibility()
 
-        # Priority + Important
         prio_row = QHBoxLayout()
         self.priority_combo = QComboBox(self)
         for p in PRIORITIES:
@@ -162,23 +372,23 @@ class TaskEditorDialog(QDialog):
         p_idx = self.priority_combo.findData(init_prio)
         if p_idx >= 0:
             self.priority_combo.setCurrentIndex(p_idx)
-        self.important_cb = QCheckBox("★ Important (repeats reminder every 10 min)", self)
+        self.important_cb = QCheckBox("★ Important", self)
         self.important_cb.setChecked(task.important if task else bool(data.get("important", False)))
         prio_row.addWidget(self.priority_combo)
         prio_row.addWidget(self.important_cb, 1)
         form.addRow("Priority", prio_row)
 
-        # Repeat
         self.repeat_combo = QComboBox(self)
-        for rm in REPEAT_MODES:
+        modes = REPEATING_MODES if daily_only else REPEAT_MODES
+        for rm in modes:
             self.repeat_combo.addItem(REPEAT_LABELS[rm], rm)
-        init_rep = task.repeat_mode if task else str(data.get("repeat_mode") or REPEAT_ONCE)
+        default_rep = REPEAT_DAILY if daily_only else REPEAT_ONCE
+        init_rep = task.repeat_mode if task else str(data.get("repeat_mode") or default_rep)
         r_idx = self.repeat_combo.findData(init_rep)
         if r_idx >= 0:
             self.repeat_combo.setCurrentIndex(r_idx)
         form.addRow("Repeat", self.repeat_combo)
 
-        # Reminder (stored separately from task date/time)
         self.reminder_combo = QComboBox(self)
         for rem in REMINDER_MODES:
             self.reminder_combo.addItem(REMINDER_LABELS[rem], rem)
@@ -231,11 +441,20 @@ class TaskEditorDialog(QDialog):
         custom_layout.addWidget(self.custom_dt_row)
         form.addRow("Custom rule", self.custom_box)
 
+        root.addLayout(form)
+
+        # Behavior A/B choice shown whenever a reminder is configured
+        init_beh = (
+            task.reminder_behavior
+            if (task and task.reminder_mode != REMINDER_NONE)
+            else data.get("reminder_behavior")
+        )
+        self.behavior_group = ReminderBehaviorGroup(initial_behavior=init_beh, parent=self)
+        root.addWidget(self.behavior_group)
+
         self.reminder_combo.currentIndexChanged.connect(self._sync_custom_visibility)
         self.custom_kind_combo.currentIndexChanged.connect(self._sync_custom_visibility)
         self._sync_custom_visibility()
-
-        root.addLayout(form)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
@@ -246,12 +465,14 @@ class TaskEditorDialog(QDialog):
         root.addWidget(buttons)
 
     def _sync_call_visibility(self) -> None:
-        is_call = self.type_combo.currentData() == TYPE_CALL
-        self.call_box.setVisible(is_call)
+        self.call_box.setVisible(self.type_combo.currentData() == TYPE_CALL)
 
     def _sync_custom_visibility(self) -> None:
-        is_custom = self.reminder_combo.currentData() == REMINDER_CUSTOM
+        rem_mode = self.reminder_combo.currentData()
+        has_rem = rem_mode != REMINDER_NONE
+        is_custom = rem_mode == REMINDER_CUSTOM
         self.custom_box.setVisible(is_custom)
+        self.behavior_group.setVisible(has_rem)
         if is_custom:
             use_dt = self.custom_kind_combo.currentData() == "datetime"
             self.custom_minutes_spin.setVisible(not use_dt)
@@ -262,6 +483,13 @@ class TaskEditorDialog(QDialog):
             QMessageBox.warning(self, "Missing Title", "Please enter a task title.")
             return
         rem_mode = self.reminder_combo.currentData()
+        if rem_mode != REMINDER_NONE and self.behavior_group.selected_behavior() is None:
+            QMessageBox.warning(
+                self,
+                "Choose Reminder Behavior",
+                "Please choose Option A (Remind only one time) or Option B (Ask me for the next reminder).",
+            )
+            return
         if rem_mode in (REMINDER_AT_START, REMINDER_10M, REMINDER_1H, REMINDER_1D) and not self.has_time_cb.isChecked():
             ans = QMessageBox.question(
                 self,
@@ -292,6 +520,7 @@ class TaskEditorDialog(QDialog):
             else:
                 custom_minutes = int(self.custom_minutes_spin.value())
 
+        beh = self.behavior_group.selected_behavior() or REMINDER_BEHAVIOR_ONE_TIME
         return {
             "title": self.title_edit.text().strip(),
             "notes": self.notes_edit.toPlainText().strip(),
@@ -306,6 +535,7 @@ class TaskEditorDialog(QDialog):
             "reminder_mode": rem_mode,
             "custom_minutes": custom_minutes,
             "reminder_custom_at": custom_at,
+            "reminder_behavior": beh,
         }
 
 
@@ -317,7 +547,7 @@ class QuickAddPreviewDialog(QDialog):
         self.parsed = parsed
         self.edited_values: dict[str, Any] | None = None
         self.setWindowTitle("Quick Add Preview")
-        self.setMinimumWidth(460)
+        self.setMinimumWidth(480)
 
         root = QVBoxLayout(self)
         root.setSpacing(10)
@@ -363,9 +593,14 @@ class QuickAddPreviewDialog(QDialog):
         form.addRow("Time:", QLabel(parsed.start_time or "Anytime", card))
         form.addRow("Repeat:", QLabel(REPEAT_LABELS.get(parsed.repeat_mode, parsed.repeat_mode), card))
         form.addRow("Reminder:", QLabel(format_reminder_preview(parsed), card))
-        form.addRow("Important:", QLabel("Yes (repeats every 10 min)" if parsed.important else "No", card))
+        form.addRow("Important:", QLabel("Yes" if parsed.important else "No", card))
         form.addRow("Priority:", QLabel(PRIORITY_LABELS.get(parsed.priority, parsed.priority), card))
         root.addWidget(card)
+
+        self.behavior_group: ReminderBehaviorGroup | None = None
+        if parsed.reminder_mode != REMINDER_NONE:
+            self.behavior_group = ReminderBehaviorGroup(initial_behavior=None, parent=self)
+            root.addWidget(self.behavior_group)
 
         btn_row = QHBoxLayout()
         cancel_btn = QPushButton("Cancel", self)
@@ -386,6 +621,18 @@ class QuickAddPreviewDialog(QDialog):
         root.addLayout(btn_row)
 
     def _save_as_parsed(self) -> None:
+        beh = REMINDER_BEHAVIOR_ONE_TIME
+        if self.behavior_group is not None:
+            chosen = self.behavior_group.selected_behavior()
+            if chosen is None:
+                QMessageBox.warning(
+                    self,
+                    "Choose Reminder Behavior",
+                    "Please choose Option A (Remind only one time) or Option B (Ask me for the next reminder).",
+                )
+                return
+            beh = chosen
+
         self.edited_values = {
             "title": self.parsed.title,
             "notes": "",
@@ -400,6 +647,7 @@ class QuickAddPreviewDialog(QDialog):
             "reminder_mode": self.parsed.reminder_mode,
             "custom_minutes": self.parsed.custom_minutes,
             "reminder_custom_at": None,
+            "reminder_behavior": beh,
         }
         self.accept()
 
@@ -415,6 +663,7 @@ class QuickAddPreviewDialog(QDialog):
             "repeat_mode": self.parsed.repeat_mode,
             "reminder_mode": self.parsed.reminder_mode,
             "custom_minutes": self.parsed.custom_minutes,
+            "reminder_behavior": self.behavior_group.selected_behavior() if self.behavior_group else None,
         }
         dlg = TaskEditorDialog(initial_data=init, parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
@@ -547,7 +796,7 @@ class ApplyTemplateDialog(QDialog):
 
         root = QVBoxLayout(self)
         if not self.templates:
-            root.addWidget(QLabel("No templates saved yet. Create one in the 'Daily tasks' tab first.", self))
+            root.addWidget(QLabel("No templates saved yet. Create one in the 'Daily Tasks' tab first.", self))
             close_btn = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
             close_btn.rejected.connect(self.reject)
             root.addWidget(close_btn)
@@ -606,18 +855,16 @@ class SettingsDialog(QDialog):
         self.settings_store = settings_store
         self.theme_name = theme_name
         self.setWindowTitle("My Day — Settings & Notification History")
-        self.setMinimumSize(680, 560)
+        self.setMinimumSize(700, 580)
 
         root = QVBoxLayout(self)
         tabs = QTabWidget(self)
         root.addWidget(tabs, 1)
 
-        # Tab 1: Settings
         settings_tab = QWidget(tabs)
         sl = QVBoxLayout(settings_tab)
         sl.setSpacing(12)
 
-        # Big visible Fedora screen notifications ON/OFF switch + state in list
         notif_card = QFrame(settings_tab)
         notif_card.setObjectName("Card")
         nl = QVBoxLayout(notif_card)
@@ -648,7 +895,7 @@ class SettingsDialog(QDialog):
         nl.addLayout(nrow)
         note_lbl = QLabel(
             "Note: A test popup verifies your Fedora notification channel only. "
-            "Task reminders run every minute via systemd --user timer.",
+            "Task and standalone reminders run every minute via systemd --user timer.",
             notif_card,
         )
         note_lbl.setObjectName("MutedLabel")
@@ -656,7 +903,6 @@ class SettingsDialog(QDialog):
         nl.addWidget(note_lbl)
         sl.addWidget(notif_card)
 
-        # Morning & Evening Briefs + Theme
         prefs_card = QFrame(settings_tab)
         prefs_card.setObjectName("Card")
         pform = QFormLayout(prefs_card)
@@ -691,7 +937,6 @@ class SettingsDialog(QDialog):
         pform.addRow("", save_prefs_btn)
         sl.addWidget(prefs_card)
 
-        # Settings state summary list (shows Fedora screen notifications state explicitly in list too)
         state_lbl = QLabel("Current settings summary:", settings_tab)
         state_lbl.setObjectName("SectionTitle")
         sl.addWidget(state_lbl)
@@ -699,7 +944,6 @@ class SettingsDialog(QDialog):
         self.settings_list.setMaximumHeight(120)
         sl.addWidget(self.settings_list)
 
-        # Backup + Optional Sample Day
         tools_row = QHBoxLayout()
         backup_btn = QPushButton("Backup DB & Export JSON...", settings_tab)
         backup_btn.clicked.connect(self._backup_clicked)
@@ -721,7 +965,6 @@ class SettingsDialog(QDialog):
 
         tabs.addTab(settings_tab, "Settings")
 
-        # Tab 2: Notification History
         hist_tab = QWidget(tabs)
         hl = QVBoxLayout(hist_tab)
         top_hist = QHBoxLayout()
@@ -733,7 +976,7 @@ class SettingsDialog(QDialog):
         hl.addLayout(top_hist)
 
         self.hist_table = QTableWidget(0, 4, hist_tab)
-        self.hist_table.setHorizontalHeaderLabels(["Time", "Task / Brief", "Status", "Reason / Details"])
+        self.hist_table.setHorizontalHeaderLabels(["Time", "Reminder / Brief", "Event / Status", "Reason / Details"])
         self.hist_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.hist_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.hist_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
@@ -827,7 +1070,7 @@ class SettingsDialog(QDialog):
     def _send_test_notification(self) -> None:
         res = send_desktop_notification(
             "My Day — Test notification",
-            "OS notification channel works. Live task reminders run via systemd timer.",
+            "OS notification channel works. Live reminders run via systemd timer.",
             urgency="normal",
         )
         if res.success:

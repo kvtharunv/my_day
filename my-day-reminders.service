@@ -4,6 +4,7 @@ After=graphical-session.target
 
 [Service]
 Type=oneshot
+KillMode=process
 ExecStart=/home/tom/.local/bin/my-day --check-reminders
 PassEnvironment=DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR WAYLAND_DISPLAY DISPLAY
 Environment=PYTHONUNBUFFERED=1
