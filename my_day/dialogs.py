@@ -48,6 +48,9 @@ from .constants import (
     REMINDER_AT_START,
     REMINDER_BEHAVIOR_ASK_NEXT,
     REMINDER_BEHAVIOR_ONE_TIME,
+    REMINDER_CATEGORIES,
+    REMINDER_CATEGORY_CALL,
+    REMINDER_CATEGORY_WORK,
     REMINDER_CUSTOM,
     REMINDER_LABELS,
     REMINDER_MODES,
@@ -137,60 +140,126 @@ class ReminderBehaviorGroup(QGroupBox):
 
 
 class ReminderEditorDialog(QDialog):
-    """Create or edit a standalone reminder (no task required) with A/B behavior choice."""
+    """Create or edit a standalone flexible reminder with Category (Work default) and A/B choice."""
 
     def __init__(
         self,
         *,
         reminder: ReminderRecord | None = None,
+        initial_data: dict[str, Any] | None = None,
+        default_date: str | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Edit Reminder" if reminder else "Add Reminder")
-        self.setMinimumWidth(480)
-
-        root = QVBoxLayout(self)
-        form = QFormLayout()
-        form.setSpacing(10)
-
-        self.title_edit = QLineEdit(reminder.title if reminder else "", self)
-        self.title_edit.setPlaceholderText("What should My Day remind you about?")
-        form.addRow("Title *", self.title_edit)
-
-        self.person_edit = QLineEdit(reminder.call_person if reminder else "", self)
-        self.person_edit.setPlaceholderText("Optional person name (for Call reminders)")
-        form.addRow("Call person", self.person_edit)
-
-        self.phone_edit = QLineEdit(reminder.call_phone if reminder else "", self)
-        self.phone_edit.setPlaceholderText("Optional phone number")
-        form.addRow("Call phone", self.phone_edit)
-
-        default_dt = (
-            parse_iso_local(reminder.fire_at)
-            if reminder is not None
-            else (now_local() + timedelta(minutes=10))
+        self.setWindowTitle(
+            "Edit Reminder (Flexible)" if reminder else "Add Reminder (Flexible)"
         )
-        assert default_dt is not None
+        self.setMinimumWidth(500)
+
+        data = initial_data or {}
+        root = QVBoxLayout(self)
+        root.setSpacing(10)
+
+        banner = QFrame(self)
+        banner.setObjectName("ReminderBanner")
+        bl = QVBoxLayout(banner)
+        bl.setContentsMargins(12, 10, 12, 10)
+        bl.setSpacing(3)
+        hdr = QLabel(
+            "🔔 Edit Reminder (Flexible)" if reminder else "🔔 Add Reminder (Flexible)",
+            banner,
+        )
+        hdr.setObjectName("SectionTitle")
+        exp = QLabel(
+            "Flexible — for this day's work. You can move it to next day. Notification at the scheduled time.",
+            banner,
+        )
+        exp.setObjectName("MutedLabel")
+        exp.setWordWrap(True)
+        bl.addWidget(hdr)
+        bl.addWidget(exp)
+        root.addWidget(banner)
+
+        self.form = QFormLayout()
+        self.form.setSpacing(10)
+
+        init_title = reminder.title if reminder else str(data.get("title", ""))
+        self.title_edit = QLineEdit(init_title, self)
+        self.title_edit.setPlaceholderText("e.g. Send report, Buy materials, Pay electricity bill")
+        self.form.addRow("Title *", self.title_edit)
+
+        self.category_combo = QComboBox(self)
+        for cat in REMINDER_CATEGORIES:
+            self.category_combo.addItem(cat, cat)
+        init_cat = (
+            reminder.category
+            if reminder is not None
+            else str(data.get("category") or REMINDER_CATEGORY_WORK)
+        )
+        cat_idx = self.category_combo.findData(init_cat)
+        if cat_idx >= 0:
+            self.category_combo.setCurrentIndex(cat_idx)
+        self.form.addRow("Category *", self.category_combo)
+
+        init_person = reminder.call_person if reminder else str(data.get("call_person", ""))
+        init_phone = reminder.call_phone if reminder else str(data.get("call_phone", ""))
+        self.person_edit = QLineEdit(init_person, self)
+        self.person_edit.setPlaceholderText("Person name (optional)")
+        self.form.addRow("Person name", self.person_edit)
+
+        self.phone_edit = QLineEdit(init_phone, self)
+        self.phone_edit.setPlaceholderText("Phone number (optional; never auto-calls)")
+        self.form.addRow("Phone", self.phone_edit)
+
+        self.notes_edit = QTextEdit(self)
+        self.notes_edit.setMaximumHeight(64)
+        self.notes_edit.setPlaceholderText("Optional notes...")
+        self.notes_edit.setPlainText(
+            reminder.notes if reminder is not None else str(data.get("notes", ""))
+        )
+        self.form.addRow("Notes", self.notes_edit)
+
+        now_dt = now_local()
+        if reminder is not None:
+            parsed_dt = parse_iso_local(reminder.fire_at) or (now_dt + timedelta(minutes=10))
+            init_qdate = QDate(parsed_dt.year, parsed_dt.month, parsed_dt.day)
+            init_qtime = QTime(parsed_dt.hour, parsed_dt.minute)
+        elif data.get("fire_at") is not None:
+            raw_fa = data["fire_at"]
+            parsed_dt = parse_iso_local(raw_fa) if isinstance(raw_fa, str) else now_local(raw_fa)
+            assert parsed_dt is not None
+            init_qdate = QDate(parsed_dt.year, parsed_dt.month, parsed_dt.day)
+            init_qtime = QTime(parsed_dt.hour, parsed_dt.minute)
+        else:
+            base_d = parse_date(default_date) if default_date else now_dt.date()
+            init_qdate = QDate(base_d.year, base_d.month, base_d.day)
+            plus_10 = now_dt + timedelta(minutes=10)
+            init_qtime = QTime(plus_10.hour, plus_10.minute)
 
         self.date_edit = QDateEdit(self)
         self.date_edit.setCalendarPopup(True)
         self.date_edit.setDisplayFormat("yyyy-MM-dd")
-        self.date_edit.setDate(QDate(default_dt.year, default_dt.month, default_dt.day))
-        form.addRow("Date *", self.date_edit)
+        self.date_edit.setDate(init_qdate)
+        self.form.addRow("Date *", self.date_edit)
 
         self.time_edit = QTimeEdit(self)
         self.time_edit.setDisplayFormat("HH:mm (hh:mm AP)")
-        self.time_edit.setTime(QTime(default_dt.hour, default_dt.minute))
-        form.addRow("Time *", self.time_edit)
+        self.time_edit.setTime(init_qtime)
+        self.form.addRow("Scheduled time *", self.time_edit)
 
         self.important_cb = QCheckBox("★ Important (urgent popup style)", self)
-        self.important_cb.setChecked(reminder.important if reminder else False)
-        form.addRow("", self.important_cb)
+        self.important_cb.setChecked(
+            reminder.important if reminder is not None else bool(data.get("important", False))
+        )
+        self.form.addRow("", self.important_cb)
 
-        root.addLayout(form)
+        root.addLayout(self.form)
+
+        self.category_combo.currentIndexChanged.connect(self._sync_call_visibility)
+        self._sync_call_visibility()
 
         # Explicitly ask A vs B with NO hidden default on brand-new reminders
-        init_beh = reminder.behavior if reminder is not None else None
+        init_beh = reminder.behavior if reminder is not None else data.get("behavior")
         self.behavior_group = ReminderBehaviorGroup(initial_behavior=init_beh, parent=self)
         root.addWidget(self.behavior_group)
 
@@ -201,6 +270,11 @@ class ReminderEditorDialog(QDialog):
         buttons.accepted.connect(self._validate_and_accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
+
+    def _sync_call_visibility(self) -> None:
+        is_call = self.category_combo.currentData() == REMINDER_CATEGORY_CALL
+        self.form.setRowVisible(self.person_edit, is_call)
+        self.form.setRowVisible(self.phone_edit, is_call)
 
     def _validate_and_accept(self) -> None:
         if not self.title_edit.text().strip():
@@ -219,10 +293,14 @@ class ReminderEditorDialog(QDialog):
         qd = self.date_edit.date()
         qt = self.time_edit.time()
         fire_dt = datetime(qd.year(), qd.month(), qd.day(), qt.hour(), qt.minute(), 0, tzinfo=LOCAL_TZ)
+        cat = str(self.category_combo.currentData() or REMINDER_CATEGORY_WORK)
+        is_call = cat == REMINDER_CATEGORY_CALL
         return {
             "title": self.title_edit.text().strip(),
-            "call_person": self.person_edit.text().strip(),
-            "call_phone": self.phone_edit.text().strip(),
+            "category": cat,
+            "notes": self.notes_edit.toPlainText().strip(),
+            "call_person": self.person_edit.text().strip() if is_call else "",
+            "call_phone": self.phone_edit.text().strip() if is_call else "",
             "fire_at": fire_dt,
             "important": self.important_cb.isChecked(),
             "behavior": self.behavior_group.selected_behavior() or REMINDER_BEHAVIOR_ONE_TIME,
@@ -270,7 +348,7 @@ class CustomDateTimeDialog(QDialog):
 
 
 class TaskEditorDialog(QDialog):
-    """Create or edit a task with optional time, call details, repeat, and A/B reminder."""
+    """Create or edit a compulsory task with required scheduled time, priority, repeat, and 10m warning."""
 
     def __init__(
         self,
@@ -283,27 +361,47 @@ class TaskEditorDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.daily_only = daily_only
+        self._editing_task = task
+        self._original_due_date = task.due_date if task else None
         self.setWindowTitle(
-            ("Edit Daily Task" if daily_only else "Edit Task")
+            ("Edit Daily Task (Compulsory)" if daily_only else "Edit Task (Compulsory)")
             if task
-            else ("Add Daily Task" if daily_only else "Add Task")
+            else ("Add Daily Task (Compulsory)" if daily_only else "Add Task (Compulsory)")
         )
-        self.setMinimumWidth(480)
+        self.setMinimumWidth(500)
 
         data = initial_data or {}
         root = QVBoxLayout(self)
-        form = QFormLayout()
-        form.setSpacing(10)
+        root.setSpacing(10)
+
+        banner = QFrame(self)
+        banner.setObjectName("TaskBanner")
+        bl = QVBoxLayout(banner)
+        bl.setContentsMargins(12, 10, 12, 10)
+        bl.setSpacing(3)
+        hdr_title = (
+            ("🎯 Edit Daily Task (Compulsory)" if daily_only else "🎯 Edit Task (Compulsory)")
+            if task
+            else ("🎯 Add Daily Task (Compulsory)" if daily_only else "🎯 Add Task (Compulsory)")
+        )
+        hdr = QLabel(hdr_title, banner)
+        hdr.setObjectName("SectionTitle")
+        exp = QLabel(
+            "Compulsory — must complete on this day. Notification at the scheduled time.",
+            banner,
+        )
+        exp.setObjectName("MutedLabel")
+        exp.setWordWrap(True)
+        bl.addWidget(hdr)
+        bl.addWidget(exp)
+        root.addWidget(banner)
+
+        self.form = QFormLayout()
+        self.form.setSpacing(10)
 
         self.title_edit = QLineEdit(task.title if task else str(data.get("title", "")), self)
-        self.title_edit.setPlaceholderText("What needs to be done?")
-        form.addRow("Title *", self.title_edit)
-
-        self.notes_edit = QTextEdit(self)
-        self.notes_edit.setMaximumHeight(68)
-        self.notes_edit.setPlaceholderText("Optional notes...")
-        self.notes_edit.setPlainText(task.notes if task else str(data.get("notes", "")))
-        form.addRow("Notes", self.notes_edit)
+        self.title_edit.setPlaceholderText("Compulsory work that must be completed on this day")
+        self.form.addRow("Title *", self.title_edit)
 
         self.date_edit = QDateEdit(self)
         self.date_edit.setCalendarPopup(True)
@@ -315,54 +413,22 @@ class TaskEditorDialog(QDialog):
         )
         d = parse_date(init_date)
         self.date_edit.setDate(QDate(d.year, d.month, d.day))
-        form.addRow("Start / due date" if daily_only else "Date", self.date_edit)
+        self.form.addRow("Start date *" if daily_only else "Date *", self.date_edit)
 
-        time_row = QHBoxLayout()
+        now_dt = now_local()
         init_time = task.start_time if task else data.get("start_time")
-        self.has_time_cb = QCheckBox("Set start time", self)
-        self.has_time_cb.setChecked(bool(init_time))
         self.time_edit = QTimeEdit(self)
         self.time_edit.setDisplayFormat("HH:mm (hh:mm AP)")
         if init_time:
             t = parse_time_hhmm(init_time)
             if t:
                 self.time_edit.setTime(QTime(t.hour, t.minute))
+        elif d == now_dt.date():
+            plus_10 = now_dt + timedelta(minutes=10)
+            self.time_edit.setTime(QTime(plus_10.hour, plus_10.minute))
         else:
             self.time_edit.setTime(QTime(9, 0))
-        self.time_edit.setEnabled(self.has_time_cb.isChecked())
-        self.has_time_cb.toggled.connect(self.time_edit.setEnabled)
-        time_row.addWidget(self.has_time_cb)
-        time_row.addWidget(self.time_edit, 1)
-        form.addRow("Time", time_row)
-
-        self.type_combo = QComboBox(self)
-        for tt in TASK_TYPES:
-            self.type_combo.addItem(tt, tt)
-        init_type = task.task_type if task else str(data.get("task_type") or TYPE_TASK)
-        idx = self.type_combo.findData(init_type)
-        if idx >= 0:
-            self.type_combo.setCurrentIndex(idx)
-        form.addRow("Type", self.type_combo)
-
-        self.call_box = QWidget(self)
-        call_form = QFormLayout(self.call_box)
-        call_form.setContentsMargins(0, 0, 0, 0)
-        self.person_edit = QLineEdit(
-            task.call_person if task else str(data.get("call_person", "")),
-            self.call_box,
-        )
-        self.person_edit.setPlaceholderText("Person name")
-        self.phone_edit = QLineEdit(
-            task.call_phone if task else str(data.get("call_phone", "")),
-            self.call_box,
-        )
-        self.phone_edit.setPlaceholderText("Phone number (optional; never auto-calls)")
-        call_form.addRow("Person", self.person_edit)
-        call_form.addRow("Phone", self.phone_edit)
-        form.addRow("", self.call_box)
-
-        self.type_combo.currentIndexChanged.connect(self._sync_call_visibility)
-        self._sync_call_visibility()
+        self.form.addRow("Scheduled time *", self.time_edit)
 
         prio_row = QHBoxLayout()
         self.priority_combo = QComboBox(self)
@@ -372,11 +438,43 @@ class TaskEditorDialog(QDialog):
         p_idx = self.priority_combo.findData(init_prio)
         if p_idx >= 0:
             self.priority_combo.setCurrentIndex(p_idx)
-        self.important_cb = QCheckBox("★ Important", self)
+        self.important_cb = QCheckBox("★ Important (urgent popup)", self)
         self.important_cb.setChecked(task.important if task else bool(data.get("important", False)))
         prio_row.addWidget(self.priority_combo)
         prio_row.addWidget(self.important_cb, 1)
-        form.addRow("Priority", prio_row)
+        self.form.addRow("Priority", prio_row)
+
+        self.type_combo = QComboBox(self)
+        for tt in TASK_TYPES:
+            self.type_combo.addItem(tt, tt)
+        init_type = task.task_type if task else str(data.get("task_type") or TYPE_TASK)
+        idx = self.type_combo.findData(init_type)
+        if idx >= 0:
+            self.type_combo.setCurrentIndex(idx)
+        self.form.addRow("Type", self.type_combo)
+
+        self.person_edit = QLineEdit(
+            task.call_person if task else str(data.get("call_person", "")),
+            self,
+        )
+        self.person_edit.setPlaceholderText("Person name")
+        self.form.addRow("Person", self.person_edit)
+
+        self.phone_edit = QLineEdit(
+            task.call_phone if task else str(data.get("call_phone", "")),
+            self,
+        )
+        self.phone_edit.setPlaceholderText("Phone number (optional; never auto-calls)")
+        self.form.addRow("Phone", self.phone_edit)
+
+        self.type_combo.currentIndexChanged.connect(self._sync_call_visibility)
+        self._sync_call_visibility()
+
+        self.notes_edit = QTextEdit(self)
+        self.notes_edit.setMaximumHeight(68)
+        self.notes_edit.setPlaceholderText("Optional notes...")
+        self.notes_edit.setPlainText(task.notes if task else str(data.get("notes", "")))
+        self.form.addRow("Notes", self.notes_edit)
 
         self.repeat_combo = QComboBox(self)
         modes = REPEATING_MODES if daily_only else REPEAT_MODES
@@ -387,74 +485,26 @@ class TaskEditorDialog(QDialog):
         r_idx = self.repeat_combo.findData(init_rep)
         if r_idx >= 0:
             self.repeat_combo.setCurrentIndex(r_idx)
-        form.addRow("Repeat", self.repeat_combo)
+        self.form.addRow("Repeat", self.repeat_combo)
 
-        self.reminder_combo = QComboBox(self)
-        for rem in REMINDER_MODES:
-            self.reminder_combo.addItem(REMINDER_LABELS[rem], rem)
-        init_rem = task.reminder_mode if task else str(data.get("reminder_mode") or REMINDER_NONE)
-        rem_idx = self.reminder_combo.findData(init_rem)
-        if rem_idx >= 0:
-            self.reminder_combo.setCurrentIndex(rem_idx)
-        form.addRow("Reminder", self.reminder_combo)
-
-        self.custom_box = QWidget(self)
-        custom_layout = QVBoxLayout(self.custom_box)
-        custom_layout.setContentsMargins(0, 0, 0, 0)
-        custom_row = QHBoxLayout()
-        self.custom_kind_combo = QComboBox(self.custom_box)
-        self.custom_kind_combo.addItem("Minutes before start time", "minutes")
-        self.custom_kind_combo.addItem("Specific date & time", "datetime")
-
-        self.custom_minutes_spin = QSpinBox(self.custom_box)
-        self.custom_minutes_spin.setRange(1, 10080)
-        self.custom_minutes_spin.setSuffix(" min before")
-        init_cmin = task.custom_minutes if task else int(data.get("custom_minutes") or 15)
-        self.custom_minutes_spin.setValue(max(1, init_cmin or 15))
-
-        self.custom_dt_row = QWidget(self.custom_box)
-        cdt_l = QHBoxLayout(self.custom_dt_row)
-        cdt_l.setContentsMargins(0, 0, 0, 0)
-        self.custom_date_edit = QDateEdit(self.custom_dt_row)
-        self.custom_date_edit.setCalendarPopup(True)
-        self.custom_date_edit.setDisplayFormat("yyyy-MM-dd")
-        self.custom_time_edit = QTimeEdit(self.custom_dt_row)
-        self.custom_time_edit.setDisplayFormat("HH:mm")
-
-        init_cat = task.reminder_custom_at if task else data.get("reminder_custom_at")
-        if init_cat:
-            parsed_c = parse_iso_local(init_cat)
-            if parsed_c is not None:
-                self.custom_kind_combo.setCurrentIndex(1)
-                self.custom_date_edit.setDate(QDate(parsed_c.year, parsed_c.month, parsed_c.day))
-                self.custom_time_edit.setTime(QTime(parsed_c.hour, parsed_c.minute))
-        else:
-            self.custom_date_edit.setDate(self.date_edit.date())
-            self.custom_time_edit.setTime(QTime(9, 0))
-
-        cdt_l.addWidget(self.custom_date_edit)
-        cdt_l.addWidget(self.custom_time_edit)
-
-        custom_row.addWidget(self.custom_kind_combo)
-        custom_row.addWidget(self.custom_minutes_spin)
-        custom_layout.addLayout(custom_row)
-        custom_layout.addWidget(self.custom_dt_row)
-        form.addRow("Custom rule", self.custom_box)
-
-        root.addLayout(form)
-
-        # Behavior A/B choice shown whenever a reminder is configured
-        init_beh = (
-            task.reminder_behavior
-            if (task and task.reminder_mode != REMINDER_NONE)
-            else data.get("reminder_behavior")
+        notif_box = QWidget(self)
+        nl = QVBoxLayout(notif_box)
+        nl.setContentsMargins(0, 0, 0, 0)
+        nl.setSpacing(4)
+        main_notif_lbl = QLabel("🔔 Main popup fires automatically at the scheduled time.", notif_box)
+        main_notif_lbl.setObjectName("MutedLabel")
+        self.warn_10m_cb = QCheckBox("Warn me 10 minutes before", notif_box)
+        init_warn = (
+            task.warn_10m_before or task.reminder_mode == REMINDER_10M
+            if task is not None
+            else bool(data.get("warn_10m_before", False) or data.get("reminder_mode") == REMINDER_10M)
         )
-        self.behavior_group = ReminderBehaviorGroup(initial_behavior=init_beh, parent=self)
-        root.addWidget(self.behavior_group)
+        self.warn_10m_cb.setChecked(init_warn)
+        nl.addWidget(main_notif_lbl)
+        nl.addWidget(self.warn_10m_cb)
+        self.form.addRow("Notification", notif_box)
 
-        self.reminder_combo.currentIndexChanged.connect(self._sync_custom_visibility)
-        self.custom_kind_combo.currentIndexChanged.connect(self._sync_custom_visibility)
-        self._sync_custom_visibility()
+        root.addLayout(self.form)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
@@ -465,36 +515,29 @@ class TaskEditorDialog(QDialog):
         root.addWidget(buttons)
 
     def _sync_call_visibility(self) -> None:
-        self.call_box.setVisible(self.type_combo.currentData() == TYPE_CALL)
-
-    def _sync_custom_visibility(self) -> None:
-        rem_mode = self.reminder_combo.currentData()
-        has_rem = rem_mode != REMINDER_NONE
-        is_custom = rem_mode == REMINDER_CUSTOM
-        self.custom_box.setVisible(is_custom)
-        self.behavior_group.setVisible(has_rem)
-        if is_custom:
-            use_dt = self.custom_kind_combo.currentData() == "datetime"
-            self.custom_minutes_spin.setVisible(not use_dt)
-            self.custom_dt_row.setVisible(use_dt)
+        is_call = self.type_combo.currentData() == TYPE_CALL
+        self.form.setRowVisible(self.person_edit, is_call)
+        self.form.setRowVisible(self.phone_edit, is_call)
 
     def _validate_and_accept(self) -> None:
         if not self.title_edit.text().strip():
             QMessageBox.warning(self, "Missing Title", "Please enter a task title.")
             return
-        rem_mode = self.reminder_combo.currentData()
-        if rem_mode != REMINDER_NONE and self.behavior_group.selected_behavior() is None:
-            QMessageBox.warning(
+        qd = self.date_edit.date()
+        new_due_str = f"{qd.year():04d}-{qd.month():02d}-{qd.day():02d}"
+        if (
+            self._editing_task is not None
+            and self._original_due_date is not None
+            and new_due_str != self._original_due_date
+        ):
+            ans = QMessageBox.warning(
                 self,
-                "Choose Reminder Behavior",
-                "Please choose Option A (Remind only one time) or Option B (Ask me for the next reminder).",
-            )
-            return
-        if rem_mode in (REMINDER_AT_START, REMINDER_10M, REMINDER_1H, REMINDER_1D) and not self.has_time_cb.isChecked():
-            ans = QMessageBox.question(
-                self,
-                "No Start Time Set",
-                "This task has no start time, so the reminder will default to 9:00 AM on the date. Continue?",
+                "Move Compulsory Task?",
+                f"'{self.title_edit.text().strip()}' is a compulsory task meant for {self._original_due_date}.\n\n"
+                "Compulsory tasks must normally be completed on their scheduled day. "
+                f"Are you sure you want to move its date to {new_due_str}?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
             )
             if ans != QMessageBox.StandardButton.Yes:
                 return
@@ -503,24 +546,9 @@ class TaskEditorDialog(QDialog):
     def values(self) -> dict[str, Any]:
         qd = self.date_edit.date()
         due_str = f"{qd.year():04d}-{qd.month():02d}-{qd.day():02d}"
-        start_time: str | None = None
-        if self.has_time_cb.isChecked():
-            qt = self.time_edit.time()
-            start_time = f"{qt.hour():02d}:{qt.minute():02d}"
-
-        rem_mode = self.reminder_combo.currentData()
-        custom_minutes = 0
-        custom_at: str | None = None
-        if rem_mode == REMINDER_CUSTOM:
-            if self.custom_kind_combo.currentData() == "datetime":
-                cd = self.custom_date_edit.date()
-                ct = self.custom_time_edit.time()
-                dt = datetime(cd.year(), cd.month(), cd.day(), ct.hour(), ct.minute(), 0)
-                custom_at = format_iso_local(dt)
-            else:
-                custom_minutes = int(self.custom_minutes_spin.value())
-
-        beh = self.behavior_group.selected_behavior() or REMINDER_BEHAVIOR_ONE_TIME
+        qt = self.time_edit.time()
+        start_time = f"{qt.hour():02d}:{qt.minute():02d}"
+        warn_10m = self.warn_10m_cb.isChecked()
         return {
             "title": self.title_edit.text().strip(),
             "notes": self.notes_edit.toPlainText().strip(),
@@ -532,22 +560,26 @@ class TaskEditorDialog(QDialog):
             "call_person": self.person_edit.text().strip() if self.type_combo.currentData() == TYPE_CALL else "",
             "call_phone": self.phone_edit.text().strip() if self.type_combo.currentData() == TYPE_CALL else "",
             "repeat_mode": self.repeat_combo.currentData(),
-            "reminder_mode": rem_mode,
-            "custom_minutes": custom_minutes,
-            "reminder_custom_at": custom_at,
-            "reminder_behavior": beh,
+            "reminder_mode": REMINDER_AT_START,
+            "custom_minutes": 0,
+            "reminder_custom_at": None,
+            "reminder_behavior": REMINDER_BEHAVIOR_ONE_TIME,
+            "is_compulsory": True,
+            "warn_10m_before": warn_10m,
+            "notify_at_time": True,
         }
 
 
 class QuickAddPreviewDialog(QDialog):
-    """Shows parsed fields from Quick Add and asks before saving; lets user Edit."""
+    """Shows parsed fields from Quick Add, lets user switch Task vs Reminder, and confirms before save."""
 
     def __init__(self, parsed: QuickAddParseResult, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.parsed = parsed
+        self.result_kind: str | None = None  # "task" | "reminder"
         self.edited_values: dict[str, Any] | None = None
         self.setWindowTitle("Quick Add Preview")
-        self.setMinimumWidth(480)
+        self.setMinimumWidth(520)
 
         root = QVBoxLayout(self)
         root.setSpacing(10)
@@ -561,7 +593,7 @@ class QuickAddPreviewDialog(QDialog):
             box = QFrame(self)
             box.setObjectName("PendingCard")
             bl = QVBoxLayout(box)
-            hdr = QLabel("Please clarify before saving (did not guess):", box)
+            hdr = QLabel("Please clarify before saving (did not guess silently):", box)
             hdr.setStyleSheet("font-weight: 700;")
             bl.addWidget(hdr)
             for q in parsed.questions:
@@ -580,38 +612,133 @@ class QuickAddPreviewDialog(QDialog):
                 wl.addWidget(lbl)
             root.addWidget(wbox)
 
+        # Explicit Task vs Reminder switcher
+        switch_card = QFrame(self)
+        switch_card.setObjectName("Card")
+        sl = QVBoxLayout(switch_card)
+        sl.setContentsMargins(12, 10, 12, 10)
+        sl.setSpacing(6)
+
+        kind_row = QHBoxLayout()
+        kind_lbl = QLabel("Will create:", switch_card)
+        kind_lbl.setStyleSheet("font-weight: 700;")
+        kind_row.addWidget(kind_lbl)
+
+        self.kind_group = QButtonGroup(self)
+        self.kind_group.setExclusive(True)
+        self.rb_task = QRadioButton("🎯 Task · COMPULSORY", switch_card)
+        self.rb_task.setStyleSheet("font-weight: 700;")
+        self.rb_reminder = QRadioButton("🔔 Reminder · FLEXIBLE", switch_card)
+        self.rb_reminder.setStyleSheet("font-weight: 700;")
+        self.kind_group.addButton(self.rb_task)
+        self.kind_group.addButton(self.rb_reminder)
+        kind_row.addWidget(self.rb_task)
+        kind_row.addWidget(self.rb_reminder)
+        kind_row.addStretch(1)
+        sl.addLayout(kind_row)
+
+        self.kind_explain_lbl = QLabel("", switch_card)
+        self.kind_explain_lbl.setObjectName("MutedLabel")
+        self.kind_explain_lbl.setWordWrap(True)
+        sl.addWidget(self.kind_explain_lbl)
+        root.addWidget(switch_card)
+
+        # Editable summary fields
         card = QFrame(self)
         card.setObjectName("Card")
-        form = QFormLayout(card)
-        form.setContentsMargins(12, 12, 12, 12)
-        form.setSpacing(6)
-        form.addRow("Title:", QLabel(parsed.title or "(missing)", card))
-        form.addRow("Type:", QLabel(parsed.task_type, card))
-        if parsed.task_type == TYPE_CALL and parsed.call_person:
-            form.addRow("Call person:", QLabel(parsed.call_person, card))
-        form.addRow("Date:", QLabel(parsed.due_date, card))
-        form.addRow("Time:", QLabel(parsed.start_time or "Anytime", card))
-        form.addRow("Repeat:", QLabel(REPEAT_LABELS.get(parsed.repeat_mode, parsed.repeat_mode), card))
-        form.addRow("Reminder:", QLabel(format_reminder_preview(parsed), card))
-        form.addRow("Important:", QLabel("Yes" if parsed.important else "No", card))
-        form.addRow("Priority:", QLabel(PRIORITY_LABELS.get(parsed.priority, parsed.priority), card))
+        self.form = QFormLayout(card)
+        self.form.setContentsMargins(12, 12, 12, 12)
+        self.form.setSpacing(8)
+
+        self.title_edit = QLineEdit(parsed.title, card)
+        self.form.addRow("Title *", self.title_edit)
+
+        d = parse_date(parsed.due_date)
+        self.date_edit = QDateEdit(card)
+        self.date_edit.setCalendarPopup(True)
+        self.date_edit.setDisplayFormat("yyyy-MM-dd")
+        self.date_edit.setDate(QDate(d.year, d.month, d.day))
+        self.form.addRow("Date *", self.date_edit)
+
+        self.time_edit = QTimeEdit(card)
+        self.time_edit.setDisplayFormat("HH:mm (hh:mm AP)")
+        if parsed.start_time:
+            t = parse_time_hhmm(parsed.start_time)
+            if t:
+                self.time_edit.setTime(QTime(t.hour, t.minute))
+        else:
+            plus_10 = now_local() + timedelta(minutes=10)
+            self.time_edit.setTime(QTime(plus_10.hour, plus_10.minute))
+        self.form.addRow("Scheduled time *", self.time_edit)
+
+        # Reminder-only fields
+        self.rem_category_combo = QComboBox(card)
+        for cat in REMINDER_CATEGORIES:
+            self.rem_category_combo.addItem(cat, cat)
+        c_idx = self.rem_category_combo.findData(parsed.reminder_category)
+        if c_idx >= 0:
+            self.rem_category_combo.setCurrentIndex(c_idx)
+        self.form.addRow("Category *", self.rem_category_combo)
+
+        self.rem_person_edit = QLineEdit(parsed.call_person, card)
+        self.rem_person_edit.setPlaceholderText("Person name (optional)")
+        self.form.addRow("Person name", self.rem_person_edit)
+
+        self.rem_phone_edit = QLineEdit("", card)
+        self.rem_phone_edit.setPlaceholderText("Phone number (optional)")
+        self.form.addRow("Phone", self.rem_phone_edit)
+
+        # Task-only fields
+        self.task_type_combo = QComboBox(card)
+        for tt in TASK_TYPES:
+            self.task_type_combo.addItem(tt, tt)
+        tt_idx = self.task_type_combo.findData(parsed.task_type)
+        if tt_idx >= 0:
+            self.task_type_combo.setCurrentIndex(tt_idx)
+        self.form.addRow("Task type", self.task_type_combo)
+
+        self.repeat_combo = QComboBox(card)
+        for rm in REPEAT_MODES:
+            self.repeat_combo.addItem(REPEAT_LABELS[rm], rm)
+        r_idx = self.repeat_combo.findData(parsed.repeat_mode)
+        if r_idx >= 0:
+            self.repeat_combo.setCurrentIndex(r_idx)
+        self.form.addRow("Repeat", self.repeat_combo)
+
+        self.priority_combo = QComboBox(card)
+        for p in PRIORITIES:
+            self.priority_combo.addItem(PRIORITY_LABELS[p], p)
+        p_idx = self.priority_combo.findData(parsed.priority)
+        if p_idx >= 0:
+            self.priority_combo.setCurrentIndex(p_idx)
+        self.form.addRow("Priority", self.priority_combo)
+
+        self.important_cb = QCheckBox("★ Important", card)
+        self.important_cb.setChecked(parsed.important)
+        self.form.addRow("", self.important_cb)
+
+        self.warn_10m_cb = QCheckBox("Warn me 10 minutes before", card)
+        self.warn_10m_cb.setChecked(parsed.warn_10m_before or parsed.reminder_mode == REMINDER_10M)
+        self.form.addRow("Notification", self.warn_10m_cb)
+
+        self.notes_edit = QLineEdit("", card)
+        self.notes_edit.setPlaceholderText("Optional notes...")
+        self.form.addRow("Notes", self.notes_edit)
+
         root.addWidget(card)
 
-        self.behavior_group: ReminderBehaviorGroup | None = None
-        if parsed.reminder_mode != REMINDER_NONE:
-            self.behavior_group = ReminderBehaviorGroup(initial_behavior=None, parent=self)
-            root.addWidget(self.behavior_group)
+        self.behavior_group = ReminderBehaviorGroup(initial_behavior=None, parent=self)
+        root.addWidget(self.behavior_group)
 
         btn_row = QHBoxLayout()
         cancel_btn = QPushButton("Cancel", self)
         cancel_btn.clicked.connect(self.reject)
 
-        edit_btn = QPushButton("Edit Details...", self)
+        edit_btn = QPushButton("Open Full Editor...", self)
         edit_btn.clicked.connect(self._open_editor)
 
-        self.save_btn = QPushButton("Save Task", self)
+        self.save_btn = QPushButton("Save", self)
         self.save_btn.setObjectName("PrimaryBtn")
-        self.save_btn.setEnabled(parsed.ok)
         self.save_btn.clicked.connect(self._save_as_parsed)
 
         btn_row.addWidget(cancel_btn)
@@ -620,53 +747,183 @@ class QuickAddPreviewDialog(QDialog):
         btn_row.addWidget(self.save_btn)
         root.addLayout(btn_row)
 
+        self._non_kind_clarifications = (
+            parsed.needs_clarification and not (parsed.kind_uncertain and len(parsed.questions) == 1)
+        )
+        self._clarification_edited = False
+
+        if not parsed.kind_uncertain:
+            if parsed.item_kind == "reminder":
+                self.rb_reminder.setChecked(True)
+            else:
+                self.rb_task.setChecked(True)
+
+        self.title_edit.textChanged.connect(self._mark_clarified)
+        self.date_edit.dateChanged.connect(self._mark_clarified)
+        self.time_edit.timeChanged.connect(self._mark_clarified)
+        self.rb_task.toggled.connect(self._sync_kind_ui)
+        self.rb_reminder.toggled.connect(self._sync_kind_ui)
+        self.rem_category_combo.currentIndexChanged.connect(self._sync_kind_ui)
+        self._sync_kind_ui()
+
+    def _mark_clarified(self) -> None:
+        self._clarification_edited = True
+        self._sync_kind_ui()
+
+    def selected_kind(self) -> str | None:
+        if self.rb_reminder.isChecked():
+            return "reminder"
+        if self.rb_task.isChecked():
+            return "task"
+        return None
+
+    def _sync_kind_ui(self) -> None:
+        kind = self.selected_kind()
+        is_rem = kind == "reminder"
+        is_task = kind == "task"
+
+        if is_rem:
+            self.kind_explain_lbl.setText(
+                "Flexible — for this day's work. You can move it to next day. Notification at the scheduled time."
+            )
+            self.save_btn.setText("Save Reminder (Flexible)")
+        elif is_task:
+            self.kind_explain_lbl.setText(
+                "Compulsory — must complete on this day. Notification at the scheduled time."
+            )
+            self.save_btn.setText("Save Task (Compulsory)")
+        else:
+            self.kind_explain_lbl.setText(
+                "Unsure whether this is a Task or a Reminder — please pick one above before saving."
+            )
+            self.save_btn.setText("Choose Task or Reminder")
+
+        is_call_rem = is_rem and self.rem_category_combo.currentData() == REMINDER_CATEGORY_CALL
+        self.form.setRowVisible(self.rem_category_combo, is_rem)
+        self.form.setRowVisible(self.rem_person_edit, is_call_rem)
+        self.form.setRowVisible(self.rem_phone_edit, is_call_rem)
+        self.behavior_group.setVisible(is_rem)
+
+        self.form.setRowVisible(self.task_type_combo, is_task)
+        self.form.setRowVisible(self.repeat_combo, is_task)
+        self.form.setRowVisible(self.priority_combo, is_task)
+        self.form.setRowVisible(self.warn_10m_cb, is_task)
+
+        clarified = (not self._non_kind_clarifications) or self._clarification_edited
+        can_save = kind is not None and bool(self.title_edit.text().strip()) and clarified
+        self.save_btn.setEnabled(can_save)
+
     def _save_as_parsed(self) -> None:
-        beh = REMINDER_BEHAVIOR_ONE_TIME
-        if self.behavior_group is not None:
-            chosen = self.behavior_group.selected_behavior()
-            if chosen is None:
+        kind = self.selected_kind()
+        if kind is None:
+            QMessageBox.warning(
+                self,
+                "Choose Task or Reminder",
+                "Please select whether to create a Compulsory Task or a Flexible Reminder.",
+            )
+            return
+        title = self.title_edit.text().strip()
+        if not title:
+            QMessageBox.warning(self, "Missing Title", "Please enter a title.")
+            return
+
+        qd = self.date_edit.date()
+        qt = self.time_edit.time()
+        due_str = f"{qd.year():04d}-{qd.month():02d}-{qd.day():02d}"
+        time_str = f"{qt.hour():02d}:{qt.minute():02d}"
+
+        if kind == "reminder":
+            chosen_beh = self.behavior_group.selected_behavior()
+            if chosen_beh is None:
                 QMessageBox.warning(
                     self,
                     "Choose Reminder Behavior",
                     "Please choose Option A (Remind only one time) or Option B (Ask me for the next reminder).",
                 )
                 return
-            beh = chosen
+            cat = str(self.rem_category_combo.currentData() or REMINDER_CATEGORY_WORK)
+            is_call = cat == REMINDER_CATEGORY_CALL
+            fire_dt = datetime(qd.year(), qd.month(), qd.day(), qt.hour(), qt.minute(), 0, tzinfo=LOCAL_TZ)
+            self.result_kind = "reminder"
+            self.edited_values = {
+                "title": title,
+                "category": cat,
+                "notes": self.notes_edit.text().strip(),
+                "call_person": self.rem_person_edit.text().strip() if is_call else "",
+                "call_phone": self.rem_phone_edit.text().strip() if is_call else "",
+                "fire_at": fire_dt,
+                "important": self.important_cb.isChecked(),
+                "behavior": chosen_beh,
+            }
+            self.accept()
+            return
 
+        self.result_kind = "task"
+        tt = str(self.task_type_combo.currentData() or TYPE_TASK)
         self.edited_values = {
-            "title": self.parsed.title,
-            "notes": "",
-            "due_date": self.parsed.due_date,
-            "start_time": self.parsed.start_time,
-            "priority": self.parsed.priority,
-            "important": self.parsed.important,
-            "task_type": self.parsed.task_type,
-            "call_person": self.parsed.call_person,
+            "title": title,
+            "notes": self.notes_edit.text().strip(),
+            "due_date": due_str,
+            "start_time": time_str,
+            "priority": self.priority_combo.currentData(),
+            "important": self.important_cb.isChecked(),
+            "task_type": tt,
+            "call_person": self.parsed.call_person if tt == TYPE_CALL else "",
             "call_phone": "",
-            "repeat_mode": self.parsed.repeat_mode,
-            "reminder_mode": self.parsed.reminder_mode,
-            "custom_minutes": self.parsed.custom_minutes,
+            "repeat_mode": self.repeat_combo.currentData(),
+            "reminder_mode": REMINDER_AT_START,
+            "custom_minutes": 0,
             "reminder_custom_at": None,
-            "reminder_behavior": beh,
+            "reminder_behavior": REMINDER_BEHAVIOR_ONE_TIME,
+            "is_compulsory": True,
+            "warn_10m_before": self.warn_10m_cb.isChecked(),
+            "notify_at_time": True,
         }
         self.accept()
 
     def _open_editor(self) -> None:
+        kind = self.selected_kind() or "task"
+        qd = self.date_edit.date()
+        qt = self.time_edit.time()
+        due_str = f"{qd.year():04d}-{qd.month():02d}-{qd.day():02d}"
+        time_str = f"{qt.hour():02d}:{qt.minute():02d}"
+
+        if kind == "reminder":
+            fire_dt = datetime(qd.year(), qd.month(), qd.day(), qt.hour(), qt.minute(), 0, tzinfo=LOCAL_TZ)
+            dlg = ReminderEditorDialog(
+                initial_data={
+                    "title": self.title_edit.text().strip(),
+                    "category": self.rem_category_combo.currentData(),
+                    "call_person": self.rem_person_edit.text().strip(),
+                    "call_phone": self.rem_phone_edit.text().strip(),
+                    "notes": self.notes_edit.text().strip(),
+                    "fire_at": fire_dt,
+                    "important": self.important_cb.isChecked(),
+                    "behavior": self.behavior_group.selected_behavior(),
+                },
+                parent=self,
+            )
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self.result_kind = "reminder"
+                self.edited_values = dlg.values()
+                self.accept()
+            return
+
         init = {
-            "title": self.parsed.title,
-            "due_date": self.parsed.due_date,
-            "start_time": self.parsed.start_time,
-            "priority": self.parsed.priority,
-            "important": self.parsed.important,
-            "task_type": self.parsed.task_type,
+            "title": self.title_edit.text().strip(),
+            "notes": self.notes_edit.text().strip(),
+            "due_date": due_str,
+            "start_time": time_str,
+            "priority": self.priority_combo.currentData(),
+            "important": self.important_cb.isChecked(),
+            "task_type": self.task_type_combo.currentData(),
             "call_person": self.parsed.call_person,
-            "repeat_mode": self.parsed.repeat_mode,
-            "reminder_mode": self.parsed.reminder_mode,
-            "custom_minutes": self.parsed.custom_minutes,
-            "reminder_behavior": self.behavior_group.selected_behavior() if self.behavior_group else None,
+            "repeat_mode": self.repeat_combo.currentData(),
+            "warn_10m_before": self.warn_10m_cb.isChecked(),
         }
         dlg = TaskEditorDialog(initial_data=init, parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.result_kind = "task"
             self.edited_values = dlg.values()
             self.accept()
 

@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -35,6 +36,7 @@ from .constants import (
     REMINDER_AT_START,
     REMINDER_BEHAVIOR_ASK_NEXT,
     REMINDER_BEHAVIOR_LABELS,
+    REMINDER_CATEGORY_CALL,
     REMINDER_CUSTOM,
     REMINDER_NONE,
     REMINDER_STATUS_WAITING_CHOICE,
@@ -43,7 +45,7 @@ from .constants import (
     TYPE_CALL,
 )
 from .db import ReminderRecord, TaskOccurrence, TaskRecord
-from .timeutil import format_date_header, format_time_12h, now_local, parse_iso_local, today_local
+from .timeutil import combine_local, format_date_header, format_time_12h, now_local, parse_iso_local, today_local
 
 
 def resolve_theme_name(preference: str) -> str:
@@ -88,7 +90,23 @@ def build_app_stylesheet(theme_name: str) -> str:
         border: 1px solid {c['card_border']};
         border-radius: 12px;
     }}
-    QFrame#ReminderCard {{
+    QFrame#OverdueTaskCard {{
+        background-color: {c['surface']};
+        border: 2px solid {c['danger']};
+        border-radius: 12px;
+    }}
+    QFrame#ReminderItemCard {{
+        background-color: {c['surface']};
+        border: 1px solid {c['card_border']};
+        border-left: 4px solid {c['reminder']};
+        border-radius: 12px;
+    }}
+    QFrame#ReminderCard, QFrame#ReminderBanner {{
+        background-color: {c['reminder_soft']};
+        border: 2px solid {c['reminder_border']};
+        border-radius: 12px;
+    }}
+    QFrame#TaskBanner {{
         background-color: {c['accent_soft']};
         border: 2px solid {c['accent']};
         border-radius: 12px;
@@ -106,6 +124,11 @@ def build_app_stylesheet(theme_name: str) -> str:
     QFrame#PendingCard {{
         background-color: {c['warning_soft']};
         border: 1px solid {c['warning']};
+        border-radius: 10px;
+    }}
+    QFrame#OverduePendingCard {{
+        background-color: {c['danger_soft']};
+        border: 1px solid {c['danger']};
         border-radius: 10px;
     }}
     QFrame#HeaderBar, QFrame#BottomTabBar {{
@@ -148,6 +171,15 @@ def build_app_stylesheet(theme_name: str) -> str:
     }}
     QPushButton#PrimaryBtn:hover {{
         background-color: {c['accent_hover']};
+    }}
+    QPushButton#ReminderBtn {{
+        background-color: {c['reminder']};
+        color: {c['accent_text']};
+        border: 1px solid {c['reminder']};
+        font-weight: 600;
+    }}
+    QPushButton#ReminderBtn:hover {{
+        background-color: {c['reminder_hover']};
     }}
     QPushButton#DangerBtn {{
         background-color: {c['danger_soft']};
@@ -244,7 +276,7 @@ class QuickAddBar(QFrame):
 
         self.input = QLineEdit(self)
         self.input.setPlaceholderText(
-            "Quick add: e.g. 'Call someone tomorrow 11 AM remind 10 min before' or 'Gym daily 7 AM'"
+            "Quick add: 'Remind me to send report today 4 PM' (Reminder) or 'Pay bill today 6 PM important' (Task)"
         )
         self.input.returnPressed.connect(self._emit_preview)
 
@@ -263,12 +295,13 @@ class QuickAddBar(QFrame):
 
 
 class TaskRowCard(QFrame):
-    """Task card with big checkbox, badges, call actions (copy/tel), and edit/skip/delete."""
+    """Compulsory task card with big checkbox, badges, due/overdue state, snooze, and edit/skip/delete."""
 
     toggleDone = Signal(int, str, bool)
     editRequested = Signal(int)
     deleteRequested = Signal(int, str)
     skipRequested = Signal(int, str)
+    snoozeRequested = Signal(int, str)
 
     def __init__(
         self,
@@ -276,6 +309,7 @@ class TaskRowCard(QFrame):
         *,
         theme_name: str = "light",
         show_date: bool = False,
+        snoozed_until: str | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -284,20 +318,41 @@ class TaskRowCard(QFrame):
         self.theme_name = theme_name
         c = DARK_THEME if theme_name == "dark" else LIGHT_THEME
 
-        self.setObjectName("TaskCard")
+        now_dt = now_local()
+        today_str = now_dt.date().isoformat()
+        sched_dt = (
+            combine_local(occ.occurrence_date, self.task.start_time)
+            if self.task.start_time
+            else None
+        )
+        is_overdue = occ.is_open and (
+            occ.occurrence_date < today_str
+            or (sched_dt is not None and now_dt >= sched_dt + timedelta(minutes=1))
+        )
+        is_due_now = (
+            occ.is_open
+            and not is_overdue
+            and sched_dt is not None
+            and now_dt >= sched_dt
+        )
+        snooze_dt = parse_iso_local(snoozed_until) if snoozed_until else None
+        is_snoozed = occ.is_open and snooze_dt is not None and snooze_dt > now_dt
+
+        self.setObjectName("OverdueTaskCard" if is_overdue else "TaskCard")
         outer = QHBoxLayout(self)
         outer.setContentsMargins(12, 10, 12, 10)
         outer.setSpacing(10)
 
         self.checkbox = QCheckBox(self)
         self.checkbox.setChecked(occ.is_done)
+        box_border = c["danger"] if is_overdue else c["accent"]
         self.checkbox.setStyleSheet(
             f"""
             QCheckBox::indicator {{
                 width: 24px;
                 height: 24px;
                 border-radius: 6px;
-                border: 2px solid {c['accent']};
+                border: 2px solid {box_border};
                 background: {c['surface']};
             }}
             QCheckBox::indicator:checked {{
@@ -318,6 +373,19 @@ class TaskRowCard(QFrame):
         top_line = QHBoxLayout()
         top_line.setSpacing(6)
 
+        kind_badge = QLabel("TASK · COMPULSORY", self)
+        if is_overdue:
+            kind_badge.setStyleSheet(
+                f"background:{c['danger_soft']}; color:{c['danger']}; "
+                f"padding:2px 7px; border-radius:6px; font-weight:700; font-size:10px;"
+            )
+        else:
+            kind_badge.setStyleSheet(
+                f"background:{c['accent_soft']}; color:{c['accent']}; "
+                f"padding:2px 7px; border-radius:6px; font-weight:700; font-size:10px;"
+            )
+        top_line.addWidget(kind_badge)
+
         title_lbl = QLabel(self.task.title, self)
         title_font = QFont(title_lbl.font())
         title_font.setPointSize(11)
@@ -328,6 +396,21 @@ class TaskRowCard(QFrame):
         if occ.is_done:
             title_lbl.setStyleSheet(f"color: {c['text_muted']}; text-decoration: line-through;")
         top_line.addWidget(title_lbl, 1)
+
+        if is_overdue:
+            ov_badge = QLabel("Overdue", self)
+            ov_badge.setStyleSheet(
+                f"background:{c['danger']}; color:{c['accent_text']}; "
+                f"padding:2px 7px; border-radius:6px; font-weight:700; font-size:11px;"
+            )
+            top_line.addWidget(ov_badge)
+        elif is_due_now:
+            due_badge = QLabel("Due now", self)
+            due_badge.setStyleSheet(
+                f"background:{c['warning_soft']}; color:{c['warning']}; "
+                f"padding:2px 7px; border-radius:6px; font-weight:700; font-size:11px;"
+            )
+            top_line.addWidget(due_badge)
 
         if self.task.important:
             imp_badge = QLabel("★ Important", self)
@@ -361,9 +444,17 @@ class TaskRowCard(QFrame):
         meta_parts.append(self.task.task_type)
         if self.task.repeat_mode != REPEAT_ONCE:
             meta_parts.append(f"↻ {REPEAT_LABELS.get(self.task.repeat_mode, self.task.repeat_mode)}")
-        rem_txt = _reminder_badge_text(self.task)
-        if rem_txt:
-            meta_parts.append(rem_txt)
+        if self.task.notify_at_time and self.task.start_time and occ.is_open:
+            notif_txt = "🔔 At scheduled time"
+            if self.task.warn_10m_before:
+                notif_txt += " + 10m warn"
+            meta_parts.append(notif_txt)
+        else:
+            rem_txt = _reminder_badge_text(self.task)
+            if rem_txt:
+                meta_parts.append(rem_txt)
+        if is_snoozed and snooze_dt is not None:
+            meta_parts.append(f"Snoozed until {snooze_dt.strftime('%I:%M %p').lstrip('0')}")
         if occ.is_done and occ.completed_at:
             dt = parse_iso_local(occ.completed_at)
             if dt is not None:
@@ -404,6 +495,26 @@ class TaskRowCard(QFrame):
             notes_lbl.setWordWrap(True)
             mid.addWidget(notes_lbl)
 
+        if occ.is_open and (is_due_now or is_overdue):
+            due_actions = QHBoxLayout()
+            due_actions.setSpacing(6)
+            done_btn = QPushButton("Mark completed", self)
+            done_btn.setObjectName("PrimaryBtn")
+            done_btn.setStyleSheet("padding: 4px 10px; font-size: 12px;")
+            done_btn.clicked.connect(
+                lambda: self.toggleDone.emit(self.task.id, self.occ.occurrence_date, True)
+            )
+            due_actions.addWidget(done_btn)
+
+            snooze_btn = QPushButton("Snooze notification 10 minutes", self)
+            snooze_btn.setStyleSheet("padding: 4px 10px; font-size: 12px;")
+            snooze_btn.clicked.connect(
+                lambda: self.snoozeRequested.emit(self.task.id, self.occ.occurrence_date)
+            )
+            due_actions.addWidget(snooze_btn)
+            due_actions.addStretch(1)
+            mid.addLayout(due_actions)
+
         outer.addLayout(mid, 1)
 
         actions = QHBoxLayout()
@@ -433,13 +544,35 @@ class TaskRowCard(QFrame):
         btn.setText("Copied!")
 
 
+def _attach_next_reminder_menu(btn: QPushButton, reminder_id: int, callback: Callable[[int, str], None]) -> None:
+    """Attach the 10 minutes / 1 hour / Custom time menu to a 'Next reminder...' button."""
+    menu = QMenu(btn)
+    act_10m = menu.addAction("In 10 minutes")
+    act_1h = menu.addAction("In 1 hour")
+    act_custom = menu.addAction("Custom time...")
+    act_10m.triggered.connect(lambda: callback(reminder_id, "10m"))
+    act_1h.triggered.connect(lambda: callback(reminder_id, "1h"))
+    act_custom.triggered.connect(lambda: callback(reminder_id, "custom"))
+    btn.setMenu(menu)
+
+
 class WaitingReminderCard(QFrame):
-    """Inline 'Next reminder when?' prompt card for waiting-choice reminders."""
+    """Inline prompt card for due/waiting-choice reminders or next-morning pending reminders."""
 
-    scheduleChoice = Signal(int, str)  # reminder_id, '10m' | '1h' | 'tomorrow_same_time' | 'custom'
+    scheduleChoice = Signal(int, str)  # reminder_id, '10m' | '1h' | 'custom'
+    moveNextDayClicked = Signal(int)
+    doTodayClicked = Signal(int)
     doneClicked = Signal(int)
+    removeClicked = Signal(int)
 
-    def __init__(self, rem: ReminderRecord, theme_name: str = "light", parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        rem: ReminderRecord,
+        theme_name: str = "light",
+        *,
+        is_past_pending: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("WaitingChoiceCard")
         c = DARK_THEME if theme_name == "dark" else LIGHT_THEME
@@ -448,17 +581,39 @@ class WaitingReminderCard(QFrame):
         root.setContentsMargins(14, 10, 14, 10)
         root.setSpacing(6)
 
-        hdr = QLabel(f"🔔 Next reminder when? — {rem.title}", self)
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        r_badge = QLabel("REMINDER · FLEXIBLE", self)
+        r_badge.setStyleSheet(
+            f"background:{c['reminder_soft']}; color:{c['reminder']}; "
+            f"padding:2px 7px; border-radius:6px; font-weight:700; font-size:10px;"
+        )
+        cat_badge = QLabel(rem.category, self)
+        cat_badge.setStyleSheet(
+            f"background:{c['surface_alt']}; color:{c['text']}; "
+            f"padding:2px 7px; border-radius:6px; font-weight:600; font-size:10px;"
+        )
+        prefix = "Pending from before" if is_past_pending else "Next reminder when?"
+        hdr = QLabel(f"🔔 {prefix} — {rem.title}", self)
         hdr.setStyleSheet(f"font-weight: 700; color: {c['text']}; font-size: 14px;")
         hdr.setWordWrap(True)
-        root.addWidget(hdr)
+        top.addWidget(r_badge)
+        top.addWidget(cat_badge)
+        top.addWidget(hdr, 1)
+        root.addLayout(top)
 
-        details: list[str] = ["Waiting for next-reminder choice"]
-        if rem.call_person:
+        details: list[str] = []
+        if is_past_pending:
+            details.append(f"Scheduled {rem.fire_at[:10]}")
+        else:
+            details.append("Waiting for choice")
+        if rem.category == REMINDER_CATEGORY_CALL and rem.call_person:
             details.append(f"Call {rem.call_person}" + (f" ({rem.call_phone})" if rem.call_phone else ""))
         fired_dt = parse_iso_local(rem.last_fired_at or rem.fire_at)
         if fired_dt is not None:
-            details.append(f"Fired {fired_dt.strftime('%Y-%m-%d %I:%M %p').lstrip('0')}")
+            details.append(fired_dt.strftime("%Y-%m-%d %I:%M %p").lstrip("0"))
+        if rem.notes:
+            details.append(rem.notes)
         sub = QLabel(" · ".join(details), self)
         sub.setObjectName("MutedLabel")
         sub.setWordWrap(True)
@@ -466,30 +621,40 @@ class WaitingReminderCard(QFrame):
 
         row = QHBoxLayout()
         row.setSpacing(6)
-        b10 = QPushButton("10 min", self)
-        b1h = QPushButton("1 hour", self)
-        btom = QPushButton("Tomorrow same time", self)
-        bcust = QPushButton("Custom...", self)
-        bdone = QPushButton("Done (remove)", self)
-        bdone.setObjectName("PrimaryBtn")
-
-        b10.clicked.connect(lambda: self.scheduleChoice.emit(rem.id, "10m"))
-        b1h.clicked.connect(lambda: self.scheduleChoice.emit(rem.id, "1h"))
-        btom.clicked.connect(lambda: self.scheduleChoice.emit(rem.id, "tomorrow_same_time"))
-        bcust.clicked.connect(lambda: self.scheduleChoice.emit(rem.id, "custom"))
+        bdone = QPushButton("Done", self)
+        bdone.setObjectName("ReminderBtn")
         bdone.clicked.connect(lambda: self.doneClicked.emit(rem.id))
+        row.addWidget(bdone)
 
-        for b in (b10, b1h, btom, bcust, bdone):
-            row.addWidget(b)
+        if is_past_pending:
+            btoday = QPushButton("Do today", self)
+            btoday.clicked.connect(lambda: self.doTodayClicked.emit(rem.id))
+            row.addWidget(btoday)
+
+        bnext_day = QPushButton("I will do it next day", self)
+        bnext_day.clicked.connect(lambda: self.moveNextDayClicked.emit(rem.id))
+        row.addWidget(bnext_day)
+
+        if not is_past_pending:
+            bnext = QPushButton("Next reminder...", self)
+            _attach_next_reminder_menu(bnext, rem.id, self.scheduleChoice.emit)
+            row.addWidget(bnext)
+
+        brem = QPushButton("Remove", self)
+        brem.clicked.connect(lambda: self.removeClicked.emit(rem.id))
+        row.addWidget(brem)
         row.addStretch(1)
         root.addLayout(row)
 
 
 class ReminderRowCard(QFrame):
-    """Card for an active reminder inside the dedicated Reminders tab."""
+    """Card for a flexible reminder inside Today, Calendar day view, or the Reminders tab."""
 
     scheduleChoice = Signal(int, str)
+    moveNextDayClicked = Signal(int)
+    doTodayClicked = Signal(int)
     doneClicked = Signal(int)
+    removeClicked = Signal(int)
     editClicked = Signal(int)
     deleteClicked = Signal(int)
 
@@ -498,19 +663,35 @@ class ReminderRowCard(QFrame):
         rem: ReminderRecord,
         *,
         theme_name: str = "light",
+        is_past_pending: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         c = DARK_THEME if theme_name == "dark" else LIGHT_THEME
         is_waiting_choice = rem.status == REMINDER_STATUS_WAITING_CHOICE
-        self.setObjectName("WaitingChoiceCard" if is_waiting_choice else "TaskCard")
+        is_active = rem.status in ("waiting", REMINDER_STATUS_WAITING_CHOICE)
+        self.setObjectName("WaitingChoiceCard" if (is_waiting_choice or is_past_pending) else "ReminderItemCard")
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(14, 10, 14, 10)
         outer.setSpacing(6)
 
         top = QHBoxLayout()
-        top.setSpacing(8)
+        top.setSpacing(6)
+
+        kind_badge = QLabel("REMINDER · FLEXIBLE", self)
+        kind_badge.setStyleSheet(
+            f"background:{c['reminder_soft']}; color:{c['reminder']}; "
+            f"padding:2px 7px; border-radius:6px; font-weight:700; font-size:10px;"
+        )
+        top.addWidget(kind_badge)
+
+        cat_badge = QLabel(rem.category, self)
+        cat_badge.setStyleSheet(
+            f"background:{c['surface_alt']}; color:{c['text']}; "
+            f"padding:2px 7px; border-radius:6px; font-weight:700; font-size:11px;"
+        )
+        top.addWidget(cat_badge)
 
         title_lbl = QLabel(rem.title, self)
         title_font = QFont(title_lbl.font())
@@ -530,11 +711,14 @@ class ReminderRowCard(QFrame):
         )
         top.addWidget(type_badge)
 
-        # Status badge (Waiting, Due, Waiting for next-reminder choice, Done)
+        # Status badge (Waiting, Due, Waiting for choice, Done, Removed)
         fire_dt = parse_iso_local(rem.fire_at)
         now_dt = now_local()
-        if is_waiting_choice:
-            st_text = "Waiting for next-reminder choice"
+        if is_past_pending:
+            st_text = "Pending from before"
+            st_bg, st_fg = c["warning_soft"], c["warning"]
+        elif is_waiting_choice:
+            st_text = "Due · Waiting choice"
             st_bg, st_fg = c["warning_soft"], c["warning"]
         elif rem.status == "waiting" and fire_dt is not None and now_dt >= fire_dt:
             st_text = "Due"
@@ -545,6 +729,9 @@ class ReminderRowCard(QFrame):
         elif rem.status == "done":
             st_text = "Done"
             st_bg, st_fg = c["success_soft"], c["success"]
+        elif rem.status == "removed":
+            st_text = "Removed / Fired once"
+            st_bg, st_fg = c["surface_alt"], c["text_muted"]
         else:
             st_text = rem.status
             st_bg, st_fg = c["surface_alt"], c["text_muted"]
@@ -564,21 +751,21 @@ class ReminderRowCard(QFrame):
 
         outer.addLayout(top)
 
-        # Date & time + task link + call info
         dt_str = fire_dt.strftime("%Y-%m-%d %I:%M %p").lstrip("0") if fire_dt else rem.fire_at
-        meta_parts = [f"Next: {dt_str}"]
-        if rem.task_id is not None:
-            meta_parts.append("Linked to task")
+        meta_parts = [f"Scheduled: {dt_str}"]
+        if rem.notes:
+            meta_parts.append(rem.notes)
         meta_lbl = QLabel(" · ".join(meta_parts), self)
         meta_lbl.setObjectName("MutedLabel")
+        meta_lbl.setWordWrap(True)
         outer.addWidget(meta_lbl)
 
-        if rem.call_person or rem.call_phone:
+        if rem.category == REMINDER_CATEGORY_CALL and (rem.call_person or rem.call_phone):
             crow = QHBoxLayout()
             crow.setSpacing(8)
             if rem.call_person:
                 plbl = QLabel(f"👤 Call {rem.call_person}", self)
-                plbl.setStyleSheet(f"color:{c['accent']}; font-weight:600;")
+                plbl.setStyleSheet(f"color:{c['reminder']}; font-weight:600;")
                 crow.addWidget(plbl)
             if rem.call_phone:
                 san = _sanitize_tel(rem.call_phone)
@@ -593,30 +780,34 @@ class ReminderRowCard(QFrame):
             crow.addStretch(1)
             outer.addLayout(crow)
 
-        # Inline action buttons
         act_row = QHBoxLayout()
         act_row.setSpacing(6)
-        if is_waiting_choice:
-            q_lbl = QLabel("Next reminder when?", self)
-            q_lbl.setStyleSheet("font-weight: 600;")
-            act_row.addWidget(q_lbl)
-            for label, code in (
-                ("10 min", "10m"),
-                ("1 hour", "1h"),
-                ("Tomorrow same time", "tomorrow_same_time"),
-                ("Custom...", "custom"),
-            ):
-                b = QPushButton(label, self)
-                b.clicked.connect(lambda _=False, c_code=code: self.scheduleChoice.emit(rem.id, c_code))
-                act_row.addWidget(b)
-            done_b = QPushButton("Done (remove)", self)
-            done_b.setObjectName("PrimaryBtn")
-            done_b.clicked.connect(lambda: self.doneClicked.emit(rem.id))
-            act_row.addWidget(done_b)
-        elif rem.status == "waiting":
+        if is_active:
             done_b = QPushButton("Done", self)
+            done_b.setObjectName("ReminderBtn")
             done_b.clicked.connect(lambda: self.doneClicked.emit(rem.id))
             act_row.addWidget(done_b)
+
+            if is_past_pending:
+                today_b = QPushButton("Do today", self)
+                today_b.clicked.connect(lambda: self.doTodayClicked.emit(rem.id))
+                act_row.addWidget(today_b)
+
+            next_day_b = QPushButton("I will do it next day", self)
+            next_day_b.clicked.connect(lambda: self.moveNextDayClicked.emit(rem.id))
+            act_row.addWidget(next_day_b)
+
+            next_b = QPushButton("Next reminder...", self)
+            _attach_next_reminder_menu(next_b, rem.id, self.scheduleChoice.emit)
+            act_row.addWidget(next_b)
+
+            rem_b = QPushButton("Remove", self)
+            rem_b.clicked.connect(lambda: self.removeClicked.emit(rem.id))
+            act_row.addWidget(rem_b)
+        elif rem.status == "removed":
+            next_day_b = QPushButton("I will do it next day", self)
+            next_day_b.clicked.connect(lambda: self.moveNextDayClicked.emit(rem.id))
+            act_row.addWidget(next_day_b)
 
         act_row.addStretch(1)
         edit_b = QPushButton("Edit", self)
@@ -630,8 +821,6 @@ class ReminderRowCard(QFrame):
 
 class BriefCard(QFrame):
     """In-app Morning Brief or Evening Review card."""
-
-    moveUnfinishedClicked = Signal()
 
     def __init__(self, kind: str, content: dict, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -655,19 +844,18 @@ class BriefCard(QFrame):
                 comp_lbl.setObjectName("MutedLabel")
                 comp_lbl.setWordWrap(True)
                 layout.addWidget(comp_lbl)
-
-            if int(content.get("unfinished_once_count", 0)) > 0:
-                row = QHBoxLayout()
-                btn = QPushButton("Move unfinished to tomorrow", self)
-                btn.setObjectName("PrimaryBtn")
-                btn.clicked.connect(self.moveUnfinishedClicked.emit)
-                row.addWidget(btn)
-                row.addStretch(1)
-                layout.addLayout(row)
+            unfinished_titles = content.get("unfinished_titles") or []
+            if unfinished_titles:
+                unfin_lbl = QLabel(
+                    "Still due today (compulsory): " + ", ".join(unfinished_titles[:6]),
+                    self,
+                )
+                unfin_lbl.setWordWrap(True)
+                layout.addWidget(unfin_lbl)
 
 
 class MonthCalendarWidget(QFrame):
-    """Month calendar grid with open-task dots/counts and fully-completed marks."""
+    """Month calendar grid with compulsory task counts and reminder markers."""
 
     dateSelected = Signal(str)
     monthChanged = Signal(int, int)
@@ -681,6 +869,7 @@ class MonthCalendarWidget(QFrame):
         self.month = today.month
         self.selected_date = today.isoformat()
         self.summary: dict[str, dict[str, int]] = {}
+        self.reminder_counts: dict[str, int] = {}
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 12, 12, 12)
@@ -731,7 +920,7 @@ class MonthCalendarWidget(QFrame):
 
         root.addLayout(self.grid)
 
-        legend = QLabel("● Open tasks   ✓ All completed", self)
+        legend = QLabel("● Compulsory tasks   ✓ All completed   🔔 Reminders", self)
         legend.setObjectName("MutedLabel")
         legend.setAlignment(Qt.AlignmentFlag.AlignCenter)
         root.addWidget(legend)
@@ -742,11 +931,19 @@ class MonthCalendarWidget(QFrame):
         self.theme_name = theme_name
         self._render()
 
-    def set_month_data(self, year: int, month: int, summary: dict[str, dict[str, int]], selected_date: str) -> None:
+    def set_month_data(
+        self,
+        year: int,
+        month: int,
+        summary: dict[str, dict[str, int]],
+        selected_date: str,
+        reminder_counts: dict[str, int] | None = None,
+    ) -> None:
         self.year = year
         self.month = month
         self.summary = summary
         self.selected_date = selected_date
+        self.reminder_counts = reminder_counts or {}
         self._render()
 
     def prev_month(self) -> None:
@@ -797,13 +994,17 @@ class MonthCalendarWidget(QFrame):
             info = self.summary.get(day_str, {"open": 0, "done": 0})
             open_cnt = info.get("open", 0)
             done_cnt = info.get("done", 0)
+            rem_cnt = self.reminder_counts.get(day_str, 0)
 
-            marker = ""
+            markers: list[str] = []
             if open_cnt > 0:
-                marker = f"\n● {open_cnt}"
+                markers.append(f"● {open_cnt}")
             elif done_cnt > 0:
-                marker = f"\n✓ {done_cnt}"
+                markers.append(f"✓ {done_cnt}")
+            if rem_cnt > 0:
+                markers.append(f"🔔 {rem_cnt}")
 
+            marker = ("\n" + " ".join(markers)) if markers else ""
             btn.setText(f"{day.day}{marker}")
 
             is_selected = day_str == self.selected_date
@@ -846,9 +1047,10 @@ class MonthCalendarWidget(QFrame):
 
 
 class DayWorkPanel(QFrame):
-    """Displays a selected date's normal tasks and daily tasks in separate sections."""
+    """Displays a selected date's Compulsory tasks, Daily tasks, and Reminders in separate sections."""
 
     addTaskOnDate = Signal(str)
+    addReminderOnDate = Signal(str)
     applyTemplateOnDate = Signal(str)
 
     def __init__(self, *, parent: QWidget | None = None) -> None:
@@ -865,7 +1067,12 @@ class DayWorkPanel(QFrame):
         self.date_lbl.setObjectName("SectionTitle")
         hdr.addWidget(self.date_lbl, 1)
 
-        self.add_btn = QPushButton("+ Add task on this date", self)
+        self.add_rem_btn = QPushButton("🔔 + Reminder", self)
+        self.add_rem_btn.setObjectName("ReminderBtn")
+        self.add_rem_btn.clicked.connect(lambda: self.addReminderOnDate.emit(self.selected_date))
+        hdr.addWidget(self.add_rem_btn)
+
+        self.add_btn = QPushButton("🎯 + Task", self)
         self.add_btn.setObjectName("PrimaryBtn")
         self.add_btn.clicked.connect(lambda: self.addTaskOnDate.emit(self.selected_date))
         hdr.addWidget(self.add_btn)
@@ -897,14 +1104,25 @@ class DayWorkPanel(QFrame):
         day_str: str,
         occurrences: list[TaskOccurrence],
         *,
+        reminders: list[ReminderRecord] | None = None,
+        snooze_map: dict[int, str] | None = None,
         theme_name: str,
         on_toggle: Callable[[int, str, bool], None],
         on_edit: Callable[[int], None],
         on_delete: Callable[[int, str], None],
         on_skip: Callable[[int, str], None],
+        on_snooze_task: Callable[[int, str], None] | None = None,
+        on_rem_done: Callable[[int], None] | None = None,
+        on_rem_next_day: Callable[[int], None] | None = None,
+        on_rem_choice: Callable[[int, str], None] | None = None,
+        on_rem_remove: Callable[[int], None] | None = None,
+        on_rem_edit: Callable[[int], None] | None = None,
+        on_rem_delete: Callable[[int], None] | None = None,
     ) -> None:
         self.selected_date = day_str
         self.date_lbl.setText(format_date_header(day_str))
+        day_reminders = reminders or []
+        snoozes = snooze_map or {}
 
         while self.list_layout.count() > 1:
             item = self.list_layout.takeAt(0)
@@ -920,27 +1138,34 @@ class DayWorkPanel(QFrame):
         daily_done = sum(1 for o in daily_occs if o.is_done)
         total_done = normal_done + daily_done
         self.summary_lbl.setText(
-            f"{total_done} of {len(visible)} done ({normal_done} normal, {daily_done} daily)"
+            f"Tasks: {total_done} of {len(visible)} done · Reminders: {len(day_reminders)}"
         )
 
-        if not visible:
-            empty = QLabel("No tasks scheduled on this date.", self.container)
+        if not visible and not day_reminders:
+            empty = QLabel("No compulsory tasks or reminders scheduled on this date.", self.container)
             empty.setObjectName("MutedLabel")
             self.list_layout.insertWidget(0, empty)
             return
 
         insert_idx = 0
         if normal_occs:
-            n_hdr = QLabel(f"Tasks ({len(normal_occs)})", self.container)
+            n_hdr = QLabel(f"Compulsory tasks ({len(normal_occs)})", self.container)
             n_hdr.setObjectName("SectionTitle")
             self.list_layout.insertWidget(insert_idx, n_hdr)
             insert_idx += 1
             for occ in normal_occs:
-                card = TaskRowCard(occ, theme_name=theme_name, parent=self.container)
+                card = TaskRowCard(
+                    occ,
+                    theme_name=theme_name,
+                    snoozed_until=snoozes.get(occ.task.id),
+                    parent=self.container,
+                )
                 card.toggleDone.connect(on_toggle)
                 card.editRequested.connect(on_edit)
                 card.deleteRequested.connect(on_delete)
                 card.skipRequested.connect(on_skip)
+                if on_snooze_task is not None:
+                    card.snoozeRequested.connect(on_snooze_task)
                 self.list_layout.insertWidget(insert_idx, card)
                 insert_idx += 1
 
@@ -950,10 +1175,39 @@ class DayWorkPanel(QFrame):
             self.list_layout.insertWidget(insert_idx, d_hdr)
             insert_idx += 1
             for occ in daily_occs:
-                card = TaskRowCard(occ, theme_name=theme_name, parent=self.container)
+                card = TaskRowCard(
+                    occ,
+                    theme_name=theme_name,
+                    snoozed_until=snoozes.get(occ.task.id),
+                    parent=self.container,
+                )
                 card.toggleDone.connect(on_toggle)
                 card.editRequested.connect(on_edit)
                 card.deleteRequested.connect(on_delete)
                 card.skipRequested.connect(on_skip)
+                if on_snooze_task is not None:
+                    card.snoozeRequested.connect(on_snooze_task)
                 self.list_layout.insertWidget(insert_idx, card)
+                insert_idx += 1
+
+        if day_reminders:
+            r_hdr = QLabel(f"Reminders ({len(day_reminders)})", self.container)
+            r_hdr.setObjectName("SectionTitle")
+            self.list_layout.insertWidget(insert_idx, r_hdr)
+            insert_idx += 1
+            for rem in day_reminders:
+                rcard = ReminderRowCard(rem, theme_name=theme_name, parent=self.container)
+                if on_rem_done is not None:
+                    rcard.doneClicked.connect(on_rem_done)
+                if on_rem_next_day is not None:
+                    rcard.moveNextDayClicked.connect(on_rem_next_day)
+                if on_rem_choice is not None:
+                    rcard.scheduleChoice.connect(on_rem_choice)
+                if on_rem_remove is not None:
+                    rcard.removeClicked.connect(on_rem_remove)
+                if on_rem_edit is not None:
+                    rcard.editClicked.connect(on_rem_edit)
+                if on_rem_delete is not None:
+                    rcard.deleteClicked.connect(on_rem_delete)
+                self.list_layout.insertWidget(insert_idx, rcard)
                 insert_idx += 1

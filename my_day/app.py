@@ -32,7 +32,14 @@ from .dialogs import (
 )
 from .pages import CalendarPage, CompletedPage, DailyTasksPage, RemindersPage, TodayPage
 from .quick_add import parse_quick_add
-from .reminders import mark_reminder_done, schedule_next_reminder
+from .reminders import (
+    mark_reminder_done,
+    move_reminder_to_next_day,
+    move_reminder_to_today,
+    remove_reminder,
+    schedule_next_reminder,
+    snooze_task_notification,
+)
 from .settings import SettingsStore
 from .timeutil import format_date_header, now_local, parse_iso_local, today_local
 from .widgets import build_app_stylesheet, resolve_theme_name
@@ -86,11 +93,12 @@ class MyDayMainWindow(QMainWindow):
         settings_btn.clicked.connect(self.open_settings)
         hl.addWidget(settings_btn)
 
-        add_rem_btn = QPushButton("+ Add reminder", header)
-        add_rem_btn.clicked.connect(self.open_add_reminder)
+        add_rem_btn = QPushButton("🔔 + Add Reminder (flexible)", header)
+        add_rem_btn.setObjectName("ReminderBtn")
+        add_rem_btn.clicked.connect(lambda: self.open_add_reminder(today_local().isoformat()))
         hl.addWidget(add_rem_btn)
 
-        add_btn = QPushButton("+ Add task", header)
+        add_btn = QPushButton("🎯 + Add Task (compulsory)", header)
         add_btn.setObjectName("PrimaryBtn")
         add_btn.clicked.connect(lambda: self.open_add_task(today_local().isoformat()))
         hl.addWidget(add_btn)
@@ -139,24 +147,37 @@ class MyDayMainWindow(QMainWindow):
         # Connect TodayPage
         self.today_page.quickAddRequested.connect(self.handle_quick_add)
         self.today_page.addTaskOnDate.connect(self.open_add_task)
+        self.today_page.addReminderOnDate.connect(self.open_add_reminder)
         self.today_page.editTask.connect(self.open_edit_task)
         self.today_page.deleteTask.connect(self.handle_delete_task)
         self.today_page.skipTask.connect(self.handle_skip_task)
         self.today_page.toggleTaskDone.connect(self.handle_toggle_done)
-        self.today_page.movePendingTo.connect(self.handle_move_pending)
-        self.today_page.moveUnfinishedTomorrow.connect(self.handle_move_unfinished_tomorrow)
+        self.today_page.snoozeTask.connect(self.handle_snooze_task)
         self.today_page.applyTemplateOnDate.connect(self.open_apply_template)
         self.today_page.loadSampleDay.connect(self.handle_load_sample_day)
         self.today_page.reminderScheduleChoice.connect(self.handle_reminder_next_choice)
+        self.today_page.reminderMoveNextDay.connect(self.handle_reminder_move_next_day)
+        self.today_page.reminderDoToday.connect(self.handle_reminder_do_today)
         self.today_page.reminderDone.connect(self.handle_reminder_done)
+        self.today_page.reminderRemove.connect(self.handle_reminder_remove)
+        self.today_page.reminderEdit.connect(self.open_edit_reminder)
+        self.today_page.reminderDelete.connect(self.handle_delete_reminder)
 
         # Connect CalendarPage
         self.calendar_page.addTaskOnDate.connect(self.open_add_task)
+        self.calendar_page.addReminderOnDate.connect(self.open_add_reminder)
         self.calendar_page.editTask.connect(self.open_edit_task)
         self.calendar_page.deleteTask.connect(self.handle_delete_task)
         self.calendar_page.skipTask.connect(self.handle_skip_task)
         self.calendar_page.toggleTaskDone.connect(self.handle_toggle_done)
+        self.calendar_page.snoozeTask.connect(self.handle_snooze_task)
         self.calendar_page.applyTemplateOnDate.connect(self.open_apply_template)
+        self.calendar_page.reminderScheduleChoice.connect(self.handle_reminder_next_choice)
+        self.calendar_page.reminderMoveNextDay.connect(self.handle_reminder_move_next_day)
+        self.calendar_page.reminderDone.connect(self.handle_reminder_done)
+        self.calendar_page.reminderRemove.connect(self.handle_reminder_remove)
+        self.calendar_page.reminderEdit.connect(self.open_edit_reminder)
+        self.calendar_page.reminderDelete.connect(self.handle_delete_reminder)
 
         # Connect DailyTasksPage
         self.daily_page.addDailyTask.connect(
@@ -169,11 +190,14 @@ class MyDayMainWindow(QMainWindow):
         self.daily_page.dataChanged.connect(self.refresh_all)
 
         # Connect RemindersPage
-        self.reminders_page.addReminderClicked.connect(self.open_add_reminder)
+        self.reminders_page.addReminderClicked.connect(lambda: self.open_add_reminder(today_local().isoformat()))
         self.reminders_page.editReminderClicked.connect(self.open_edit_reminder)
         self.reminders_page.deleteReminderClicked.connect(self.handle_delete_reminder)
         self.reminders_page.scheduleChoiceClicked.connect(self.handle_reminder_next_choice)
+        self.reminders_page.moveNextDayClicked.connect(self.handle_reminder_move_next_day)
+        self.reminders_page.doTodayClicked.connect(self.handle_reminder_do_today)
         self.reminders_page.doneClicked.connect(self.handle_reminder_done)
+        self.reminders_page.removeClicked.connect(self.handle_reminder_remove)
 
         # Connect CompletedPage
         self.completed_page.undoComplete.connect(lambda tid, d: self.handle_toggle_done(tid, d, False))
@@ -221,8 +245,12 @@ class MyDayMainWindow(QMainWindow):
         self.notif_badge_btn.setText(f"🔔 Notifications: {'ON' if notif_on else 'OFF'}")
         self.date_lbl.setText(format_date_header(today_local()))
 
+        self.db.ensure_upcoming_task_reminders(now=now_local())
         waiting_cnt = len(self.db.list_waiting_choice_reminders())
-        self.tab_buttons[3].setText(f"Reminders ({waiting_cnt})" if waiting_cnt > 0 else "Reminders")
+        past_rem_cnt = len(self.db.get_pending_past_reminders(today_local()))
+        attn_cnt = len({r.id for r in self.db.list_waiting_choice_reminders()} | {r.id for r in self.db.get_pending_past_reminders(today_local())})
+        del waiting_cnt, past_rem_cnt
+        self.tab_buttons[3].setText(f"Reminders ({attn_cnt})" if attn_cnt > 0 else "Reminders")
 
         self.today_page.refresh(theme)
         self.calendar_page.refresh(theme)
@@ -266,12 +294,26 @@ class MyDayMainWindow(QMainWindow):
         parsed = parse_quick_add(raw_text, now=now_local())
         dlg = QuickAddPreviewDialog(parsed, parent=self)
         if dlg.exec() == QuickAddPreviewDialog.DialogCode.Accepted and dlg.edited_values:
-            self.db.create_task(**dlg.edited_values, now=now_local())
+            if dlg.result_kind == "reminder":
+                self.db.create_reminder(**dlg.edited_values, now=now_local())
+            else:
+                self.db.create_task(**dlg.edited_values, now=now_local())
             self.today_page.quick_add.clear_text()
             self.refresh_all()
 
     def handle_toggle_done(self, task_id: int, occ_date: str, done: bool) -> None:
-        self.db.set_occurrence_done(task_id, occ_date, done=done, now=now_local())
+        self.db.set_occurrence_done(task_id, occ_date, done=done, source="app", now=now_local())
+        self.refresh_all()
+
+    def handle_snooze_task(self, task_id: int, occ_date: str) -> None:
+        snooze_task_notification(
+            self.db,
+            task_id,
+            occ_date,
+            minutes=10,
+            source="app",
+            now=now_local(),
+        )
         self.refresh_all()
 
     def handle_toggle_paused(self, task_id: int, paused: bool) -> None:
@@ -380,8 +422,8 @@ class MyDayMainWindow(QMainWindow):
         )
 
     # -------------------------------------------------------- Reminder Actions
-    def open_add_reminder(self) -> None:
-        dlg = ReminderEditorDialog(parent=self)
+    def open_add_reminder(self, default_date: str | None = None) -> None:
+        dlg = ReminderEditorDialog(default_date=default_date, parent=self)
         if dlg.exec() == ReminderEditorDialog.DialogCode.Accepted:
             self.db.create_reminder(**dlg.values(), now=now_local())
             self.refresh_all()
@@ -427,6 +469,18 @@ class MyDayMainWindow(QMainWindow):
             source="app",
             now=now_local(),
         )
+        self.refresh_all()
+
+    def handle_reminder_move_next_day(self, reminder_id: int) -> None:
+        move_reminder_to_next_day(self.db, reminder_id, source="app", now=now_local())
+        self.refresh_all()
+
+    def handle_reminder_do_today(self, reminder_id: int) -> None:
+        move_reminder_to_today(self.db, reminder_id, source="app", now=now_local())
+        self.refresh_all()
+
+    def handle_reminder_remove(self, reminder_id: int) -> None:
+        remove_reminder(self.db, reminder_id, source="app", now=now_local())
         self.refresh_all()
 
     def handle_reminder_done(self, reminder_id: int) -> None:

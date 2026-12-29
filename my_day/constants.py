@@ -50,12 +50,34 @@ REMINDER_BEHAVIOR_LABELS = {
     REMINDER_BEHAVIOR_ASK_NEXT: "Ask next reminder",
 }
 
+REMINDER_CATEGORY_WORK = "Work"
+REMINDER_CATEGORY_CALL = "Call"
+REMINDER_CATEGORY_MEETING = "Meeting"
+REMINDER_CATEGORY_PAYMENT = "Payment"
+REMINDER_CATEGORY_PERSONAL = "Personal"
+REMINDER_CATEGORY_OTHER = "Other"
+REMINDER_CATEGORIES = (
+    REMINDER_CATEGORY_WORK,
+    REMINDER_CATEGORY_CALL,
+    REMINDER_CATEGORY_MEETING,
+    REMINDER_CATEGORY_PAYMENT,
+    REMINDER_CATEGORY_PERSONAL,
+    REMINDER_CATEGORY_OTHER,
+)
+
+REMINDER_ITEM_KIND_REMINDER = "reminder"
+REMINDER_ITEM_KIND_TASK_NOTIFY = "task_notify"
+
+REMINDER_STAGE_MAIN = "main"
+REMINDER_STAGE_WARN_10M = "warn_10m"
+
 REMINDER_STATUS_WAITING = "waiting"
 REMINDER_STATUS_DUE = "due"
 REMINDER_STATUS_WAITING_CHOICE = "waiting_choice"
 REMINDER_STATUS_DONE = "done"
 REMINDER_STATUS_REMOVED = "removed"
 REMINDER_STATUS_CANCELLED = "cancelled"
+REMINDER_STATUS_FIRED = "fired"
 
 REMINDER_NONE = "none"
 REMINDER_AT_START = "at_start"
@@ -125,6 +147,10 @@ LIGHT_THEME = {
     "accent_text": "#FFFFFF",
     "violet": "#7C3AED",
     "violet_soft": "#F1E8FF",
+    "reminder": "#0F766E",
+    "reminder_hover": "#0D655E",
+    "reminder_soft": "#CCFBF1",
+    "reminder_border": "#14B8A6",
     "success": "#15803D",
     "success_soft": "#DCFCE7",
     "warning": "#B45309",
@@ -149,6 +175,10 @@ DARK_THEME = {
     "accent_text": "#FFFFFF",
     "violet": "#A78BFA",
     "violet_soft": "#2D234B",
+    "reminder": "#2DD4BF",
+    "reminder_hover": "#5EEAD4",
+    "reminder_soft": "#133A37",
+    "reminder_border": "#2DD4BF",
     "success": "#4ADE80",
     "success_soft": "#163325",
     "warning": "#FBBF24",

@@ -18,9 +18,17 @@ from .constants import (
     REMINDER_BEHAVIORS,
     REMINDER_BEHAVIOR_ASK_NEXT,
     REMINDER_BEHAVIOR_ONE_TIME,
+    REMINDER_CATEGORIES,
+    REMINDER_CATEGORY_CALL,
+    REMINDER_CATEGORY_WORK,
+    REMINDER_ITEM_KIND_REMINDER,
+    REMINDER_ITEM_KIND_TASK_NOTIFY,
     REMINDER_NONE,
+    REMINDER_STAGE_MAIN,
+    REMINDER_STAGE_WARN_10M,
     REMINDER_STATUS_CANCELLED,
     REMINDER_STATUS_DONE,
+    REMINDER_STATUS_FIRED,
     REMINDER_STATUS_REMOVED,
     REMINDER_STATUS_WAITING,
     REMINDER_STATUS_WAITING_CHOICE,
@@ -64,6 +72,9 @@ class TaskRecord:
     series_id: str | None = None
     is_paused: bool = False
     reminder_behavior: str = REMINDER_BEHAVIOR_ONE_TIME
+    is_compulsory: bool = True
+    warn_10m_before: bool = False
+    notify_at_time: bool = False
 
 
 @dataclass
@@ -109,6 +120,10 @@ class ReminderRecord:
     completed_at: str | None
     created_at: str
     updated_at: str
+    category: str = REMINDER_CATEGORY_WORK
+    notes: str = ""
+    item_kind: str = REMINDER_ITEM_KIND_REMINDER
+    notify_stage: str = REMINDER_STAGE_MAIN
 
 
 @dataclass
@@ -202,7 +217,10 @@ class Database:
                     updated_at TEXT NOT NULL DEFAULT '',
                     series_id TEXT,
                     is_paused INTEGER NOT NULL DEFAULT 0,
-                    reminder_behavior TEXT NOT NULL DEFAULT 'one_time'
+                    reminder_behavior TEXT NOT NULL DEFAULT 'one_time',
+                    is_compulsory INTEGER NOT NULL DEFAULT 1,
+                    warn_10m_before INTEGER NOT NULL DEFAULT 0,
+                    notify_at_time INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS task_instances (
@@ -247,6 +265,10 @@ class Database:
                     completed_at TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT 'Work',
+                    notes TEXT NOT NULL DEFAULT '',
+                    item_kind TEXT NOT NULL DEFAULT 'reminder',
+                    notify_stage TEXT NOT NULL DEFAULT 'main',
                     FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
                 );
 
@@ -300,6 +322,7 @@ class Database:
             )
             self._migrate_columns(conn)
             self._run_v2_migration(conn)
+            self._run_v3_migration(conn)
 
     def _migrate_columns(self, conn: sqlite3.Connection) -> None:
         """Non-destructively add any columns missing from an earlier schema."""
@@ -310,6 +333,15 @@ class Database:
                 ("series_id", "TEXT"),
                 ("is_paused", "INTEGER NOT NULL DEFAULT 0"),
                 ("reminder_behavior", "TEXT NOT NULL DEFAULT 'one_time'"),
+                ("is_compulsory", "INTEGER NOT NULL DEFAULT 1"),
+                ("warn_10m_before", "INTEGER NOT NULL DEFAULT 0"),
+                ("notify_at_time", "INTEGER NOT NULL DEFAULT 0"),
+            ],
+            "reminders": [
+                ("category", "TEXT NOT NULL DEFAULT 'Work'"),
+                ("notes", "TEXT NOT NULL DEFAULT ''"),
+                ("item_kind", "TEXT NOT NULL DEFAULT 'reminder'"),
+                ("notify_stage", "TEXT NOT NULL DEFAULT 'main'"),
             ],
             "reminder_history": [
                 ("title", "TEXT NOT NULL DEFAULT ''"),
@@ -487,6 +519,49 @@ class Database:
             "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('v2_reminders_migrated', '1')"
         )
 
+    def _run_v3_migration(self, conn: sqlite3.Connection) -> None:
+        """Additive migration: mark existing tasks compulsory and classify reminder categories/kinds."""
+        done_row = conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'v3_compulsory_and_categories'"
+        ).fetchone()
+        if done_row is not None:
+            return
+
+        # Existing tasks become compulsory tasks; those with a start_time notify at scheduled time
+        conn.execute("UPDATE tasks SET is_compulsory = 1")
+        conn.execute(
+            """
+            UPDATE tasks
+            SET notify_at_time = 1
+            WHERE start_time IS NOT NULL AND TRIM(start_time) != ''
+            """
+        )
+        conn.execute(
+            """
+            UPDATE tasks
+            SET warn_10m_before = 1
+            WHERE reminder_mode = '10m_before'
+            """
+        )
+
+        # Classify existing reminder rows without losing any Call details or statuses
+        conn.execute(
+            """
+            UPDATE reminders
+            SET item_kind = CASE WHEN task_id IS NOT NULL THEN 'task_notify' ELSE 'reminder' END,
+                notify_stage = COALESCE(NULLIF(notify_stage, ''), 'main'),
+                category = CASE
+                    WHEN TRIM(COALESCE(call_person, '')) != '' OR TRIM(COALESCE(call_phone, '')) != '' THEN 'Call'
+                    ELSE COALESCE(NULLIF(category, ''), 'Work')
+                END,
+                occurrence_date = COALESCE(NULLIF(occurrence_date, ''), substr(fire_at, 1, 10))
+            """
+        )
+
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('v3_compulsory_and_categories', '1')"
+        )
+
     @staticmethod
     def _row_to_task(row: sqlite3.Row) -> TaskRecord:
         keys = row.keys()
@@ -515,10 +590,15 @@ class Database:
             series_id=row["series_id"],
             is_paused=bool(row["is_paused"]) if "is_paused" in keys else False,
             reminder_behavior=behavior,
+            is_compulsory=bool(row["is_compulsory"]) if "is_compulsory" in keys else True,
+            warn_10m_before=bool(row["warn_10m_before"]) if "warn_10m_before" in keys else False,
+            notify_at_time=bool(row["notify_at_time"]) if "notify_at_time" in keys else False,
         )
 
     @staticmethod
     def _row_to_reminder(row: sqlite3.Row) -> ReminderRecord:
+        keys = row.keys()
+        cat = row["category"] if "category" in keys and row["category"] in REMINDER_CATEGORIES else REMINDER_CATEGORY_WORK
         return ReminderRecord(
             id=int(row["id"]),
             task_id=int(row["task_id"]) if row["task_id"] is not None else None,
@@ -537,6 +617,10 @@ class Database:
             completed_at=row["completed_at"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+            category=cat,
+            notes=row["notes"] or "" if "notes" in keys else "",
+            item_kind=row["item_kind"] or REMINDER_ITEM_KIND_REMINDER if "item_kind" in keys else REMINDER_ITEM_KIND_REMINDER,
+            notify_stage=row["notify_stage"] or REMINDER_STAGE_MAIN if "notify_stage" in keys else REMINDER_STAGE_MAIN,
         )
 
     # ------------------------------------------------------------------ Tasks
@@ -558,6 +642,9 @@ class Database:
         reminder_custom_at: str | None = None,
         reminder_behavior: str = REMINDER_BEHAVIOR_ONE_TIME,
         is_paused: bool = False,
+        is_compulsory: bool = True,
+        warn_10m_before: bool = False,
+        notify_at_time: bool | None = None,
         now: datetime | None = None,
     ) -> TaskRecord:
         clean_title = title.strip()
@@ -566,6 +653,9 @@ class Database:
         due_str = parse_date(due_date).isoformat()
         prio = priority if priority in (PRIORITY_LOW, PRIORITY_NORMAL, PRIORITY_HIGH) else PRIORITY_NORMAL
         beh = reminder_behavior if reminder_behavior in REMINDER_BEHAVIORS else REMINDER_BEHAVIOR_ONE_TIME
+        clean_time = start_time.strip() if start_time else None
+        resolved_notify = bool(notify_at_time) if notify_at_time is not None else False
+        resolved_warn = bool(warn_10m_before)
         stamp = format_iso_local(now_local(now))
         with self.connect() as conn:
             cur = conn.execute(
@@ -574,14 +664,15 @@ class Database:
                     title, notes, due_date, start_time, priority, important,
                     task_type, call_person, call_phone, repeat_mode,
                     reminder_mode, custom_minutes, reminder_custom_at,
-                    created_at, updated_at, is_paused, reminder_behavior
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    created_at, updated_at, is_paused, reminder_behavior,
+                    is_compulsory, warn_10m_before, notify_at_time
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     clean_title,
                     notes.strip(),
                     due_str,
-                    start_time.strip() if start_time else None,
+                    clean_time,
                     prio,
                     1 if important else 0,
                     task_type,
@@ -595,6 +686,9 @@ class Database:
                     stamp,
                     1 if is_paused else 0,
                     beh,
+                    1 if is_compulsory else 0,
+                    1 if resolved_warn else 0,
+                    1 if resolved_notify else 0,
                 ),
             )
             task_id = int(cur.lastrowid)
@@ -613,114 +707,142 @@ class Database:
         stamp: str,
         force_reschedule: bool = False,
     ) -> None:
-        """Create or update the `reminders` row for a task occurrence."""
-        fire_dt = compute_reminder_fire_at(
-            occurrence_date,
-            task.start_time,
-            task.reminder_mode,
-            task.custom_minutes,
-            task.reminder_custom_at,
-        )
-        existing = conn.execute(
-            """
-            SELECT * FROM reminders
-            WHERE task_id = ? AND occurrence_date = ?
-            ORDER BY id DESC LIMIT 1
-            """,
-            (task.id, occurrence_date),
-        ).fetchone()
+        """Create or update `task_notify` rows for a compulsory task occurrence."""
+        from .timeutil import combine_local  # local import avoids cycles
 
-        if fire_dt is None or task.is_paused:
-            if existing is not None and existing["status"] in (
-                REMINDER_STATUS_WAITING,
-                REMINDER_STATUS_WAITING_CHOICE,
-            ):
-                reason = "Task paused" if task.is_paused else "Task reminder removed"
-                conn.execute(
-                    "UPDATE reminders SET status = ?, completed_at = ?, updated_at = ? WHERE id = ?",
-                    (REMINDER_STATUS_CANCELLED, stamp, stamp, existing["id"]),
+        desired: dict[str, datetime] = {}
+        if not task.is_paused:
+            if task.notify_at_time and task.start_time:
+                main_dt = combine_local(occurrence_date, task.start_time)
+                desired[REMINDER_STAGE_MAIN] = main_dt
+                if task.warn_10m_before:
+                    desired[REMINDER_STAGE_WARN_10M] = main_dt - timedelta(minutes=10)
+            elif task.reminder_mode != REMINDER_NONE:
+                fire_dt = compute_reminder_fire_at(
+                    occurrence_date,
+                    task.start_time,
+                    task.reminder_mode,
+                    task.custom_minutes,
+                    task.reminder_custom_at,
                 )
+                if fire_dt is not None:
+                    desired[REMINDER_STAGE_MAIN] = fire_dt
+
+        cat = REMINDER_CATEGORY_CALL if task.task_type == "Call" else REMINDER_CATEGORY_WORK
+
+        for stage in (REMINDER_STAGE_MAIN, REMINDER_STAGE_WARN_10M):
+            existing = conn.execute(
+                """
+                SELECT * FROM reminders
+                WHERE task_id = ? AND occurrence_date = ? AND notify_stage = ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (task.id, occurrence_date, stage),
+            ).fetchone()
+            fire_dt = desired.get(stage)
+
+            if fire_dt is None:
+                if existing is not None and existing["status"] in (
+                    REMINDER_STATUS_WAITING,
+                    REMINDER_STATUS_WAITING_CHOICE,
+                ):
+                    reason = "Task paused" if task.is_paused else "Task notification removed"
+                    conn.execute(
+                        "UPDATE reminders SET status = ?, completed_at = ?, updated_at = ? WHERE id = ?",
+                        (REMINDER_STATUS_CANCELLED, stamp, stamp, existing["id"]),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO reminder_history (
+                            task_id, occurrence_date, title, status, reason, channel, fired_at
+                        ) VALUES (?, ?, ?, 'Cancelled', ?, 'app', ?)
+                        """,
+                        (task.id, occurrence_date, task.title, reason, stamp),
+                    )
+                continue
+
+            fire_iso = format_iso_local(fire_dt)
+            if existing is None:
                 conn.execute(
                     """
-                    INSERT INTO reminder_history (
-                        task_id, occurrence_date, title, status, reason, channel, fired_at
-                    ) VALUES (?, ?, ?, 'Cancelled', ?, 'app', ?)
+                    INSERT INTO reminders (
+                        task_id, occurrence_date, title, call_person, call_phone,
+                        important, behavior, status, fire_at, base_fire_at,
+                        last_fired_at, fired_count, step_seq, completed_at,
+                        created_at, updated_at, category, notes, item_kind, notify_stage
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, NULL, ?, ?, ?, ?, ?, ?)
                     """,
-                    (task.id, occurrence_date, task.title, reason, stamp),
+                    (
+                        task.id,
+                        occurrence_date,
+                        task.title,
+                        task.call_person,
+                        task.call_phone,
+                        1 if task.important else 0,
+                        task.reminder_behavior,
+                        REMINDER_STATUS_WAITING,
+                        fire_iso,
+                        fire_iso,
+                        stamp,
+                        stamp,
+                        cat,
+                        task.notes,
+                        REMINDER_ITEM_KIND_TASK_NOTIFY,
+                        stage,
+                    ),
                 )
-            return
-
-        fire_iso = format_iso_local(fire_dt)
-        if existing is None:
-            conn.execute(
-                """
-                INSERT INTO reminders (
-                    task_id, occurrence_date, title, call_person, call_phone,
-                    important, behavior, status, fire_at, base_fire_at,
-                    last_fired_at, fired_count, step_seq, completed_at,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, NULL, ?, ?)
-                """,
-                (
-                    task.id,
-                    occurrence_date,
-                    task.title,
-                    task.call_person,
-                    task.call_phone,
-                    1 if task.important else 0,
-                    task.reminder_behavior,
-                    REMINDER_STATUS_WAITING,
-                    fire_iso,
-                    fire_iso,
-                    stamp,
-                    stamp,
-                ),
-            )
-        elif force_reschedule and existing["status"] in (
-            REMINDER_STATUS_WAITING,
-            REMINDER_STATUS_WAITING_CHOICE,
-            REMINDER_STATUS_CANCELLED,
-        ):
-            conn.execute(
-                """
-                UPDATE reminders
-                SET title = ?, call_person = ?, call_phone = ?, important = ?,
-                    behavior = ?, status = ?, fire_at = ?, base_fire_at = ?,
-                    step_seq = step_seq + 1, completed_at = NULL, updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    task.title,
-                    task.call_person,
-                    task.call_phone,
-                    1 if task.important else 0,
-                    task.reminder_behavior,
-                    REMINDER_STATUS_WAITING,
-                    fire_iso,
-                    fire_iso,
-                    stamp,
-                    existing["id"],
-                ),
-            )
-        else:
-            # Keep metadata synced without re-arming an already removed/done reminder
-            conn.execute(
-                """
-                UPDATE reminders
-                SET title = ?, call_person = ?, call_phone = ?, important = ?,
-                    behavior = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    task.title,
-                    task.call_person,
-                    task.call_phone,
-                    1 if task.important else 0,
-                    task.reminder_behavior,
-                    stamp,
-                    existing["id"],
-                ),
-            )
+            elif force_reschedule and existing["status"] in (
+                REMINDER_STATUS_WAITING,
+                REMINDER_STATUS_WAITING_CHOICE,
+                REMINDER_STATUS_CANCELLED,
+                REMINDER_STATUS_FIRED,
+            ):
+                conn.execute(
+                    """
+                    UPDATE reminders
+                    SET title = ?, call_person = ?, call_phone = ?, important = ?,
+                        behavior = ?, status = ?, fire_at = ?, base_fire_at = ?,
+                        step_seq = step_seq + 1, completed_at = NULL, updated_at = ?,
+                        category = ?, notes = ?, item_kind = ?, notify_stage = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        task.title,
+                        task.call_person,
+                        task.call_phone,
+                        1 if task.important else 0,
+                        task.reminder_behavior,
+                        REMINDER_STATUS_WAITING,
+                        fire_iso,
+                        fire_iso,
+                        stamp,
+                        cat,
+                        task.notes,
+                        REMINDER_ITEM_KIND_TASK_NOTIFY,
+                        stage,
+                        existing["id"],
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE reminders
+                    SET title = ?, call_person = ?, call_phone = ?, important = ?,
+                        behavior = ?, updated_at = ?, category = ?, notes = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        task.title,
+                        task.call_person,
+                        task.call_phone,
+                        1 if task.important else 0,
+                        task.reminder_behavior,
+                        stamp,
+                        cat,
+                        task.notes,
+                        existing["id"],
+                    ),
+                )
 
     def get_task(self, task_id: int) -> TaskRecord | None:
         with self.connect() as conn:
@@ -745,6 +867,8 @@ class Database:
         custom_minutes: int = 0,
         reminder_custom_at: str | None = None,
         reminder_behavior: str | None = None,
+        warn_10m_before: bool | None = None,
+        notify_at_time: bool | None = None,
         now: datetime | None = None,
     ) -> TaskRecord:
         clean_title = title.strip()
@@ -764,6 +888,8 @@ class Database:
                 if reminder_behavior in REMINDER_BEHAVIORS
                 else old_task.reminder_behavior
             )
+            resolved_warn = old_task.warn_10m_before if warn_10m_before is None else bool(warn_10m_before)
+            resolved_notify = old_task.notify_at_time if notify_at_time is None else bool(notify_at_time)
 
             conn.execute(
                 """
@@ -772,7 +898,7 @@ class Database:
                     priority = ?, important = ?, task_type = ?,
                     call_person = ?, call_phone = ?, repeat_mode = ?,
                     reminder_mode = ?, custom_minutes = ?, reminder_custom_at = ?,
-                    reminder_behavior = ?, updated_at = ?
+                    reminder_behavior = ?, warn_10m_before = ?, notify_at_time = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -790,6 +916,8 @@ class Database:
                     int(custom_minutes or 0),
                     reminder_custom_at,
                     beh,
+                    1 if resolved_warn else 0,
+                    1 if resolved_notify else 0,
                     stamp,
                     task_id,
                 ),
@@ -805,6 +933,8 @@ class Database:
                 or old_task.reminder_custom_at != new_task.reminder_custom_at
                 or old_task.repeat_mode != new_task.repeat_mode
                 or old_task.reminder_behavior != new_task.reminder_behavior
+                or old_task.warn_10m_before != new_task.warn_10m_before
+                or old_task.notify_at_time != new_task.notify_at_time
             )
             if old_task.due_date != new_task.due_date and new_task.repeat_mode == REPEAT_ONCE:
                 conn.execute(
@@ -812,7 +942,7 @@ class Database:
                     (task_id, old_task.due_date),
                 )
 
-            if new_task.reminder_mode == REMINDER_NONE:
+            if new_task.reminder_mode == REMINDER_NONE and not new_task.notify_at_time:
                 self._cancel_task_reminders_conn(conn, task_id, None, "Task reminder removed", stamp)
             elif not new_task.is_paused:
                 rows = conn.execute(
@@ -894,7 +1024,7 @@ class Database:
             task = self._row_to_task(new_row)
             if paused:
                 self._cancel_task_reminders_conn(conn, task_id, None, "Daily task paused", stamp)
-            elif task.reminder_mode != REMINDER_NONE:
+            elif task.notify_at_time or task.reminder_mode != REMINDER_NONE:
                 next_d = self.next_occurrence_date(task, today=now_dt.date(), conn=conn)
                 if next_d is not None:
                     self._sync_task_reminder(conn, task, next_d, stamp=stamp, force_reschedule=True)
@@ -1011,6 +1141,7 @@ class Database:
         occurrence_date: str | date,
         done: bool = True,
         *,
+        source: str = "app",
         now: datetime | None = None,
     ) -> None:
         occ_str = parse_date(occurrence_date).isoformat()
@@ -1027,22 +1158,40 @@ class Database:
                     """,
                     (task_id, occ_str, stamp),
                 )
+                t_row = conn.execute("SELECT title FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                t_title = t_row["title"] if t_row else ""
+                conn.execute(
+                    """
+                    INSERT INTO reminder_history (
+                        task_id, occurrence_date, title, status, reason, channel, fired_at
+                    ) VALUES (?, ?, ?, 'Completed', ?, ?, ?)
+                    """,
+                    (
+                        task_id,
+                        occ_str,
+                        t_title,
+                        f"Completed at {now_dt.strftime('%H:%M')} ({source})",
+                        source,
+                        stamp,
+                    ),
+                )
                 self._cancel_task_reminders_conn(conn, task_id, occ_str, "Task completed", stamp)
             else:
                 conn.execute(
                     "DELETE FROM task_instances WHERE task_id = ? AND occurrence_date = ?",
                     (task_id, occ_str),
                 )
-                # Re-arm cancelled unfired reminder if task still has reminder enabled
-                rem_row = conn.execute(
-                    "SELECT * FROM reminders WHERE task_id = ? AND occurrence_date = ? ORDER BY id DESC LIMIT 1",
+                # Re-arm cancelled unfired notifications if task still has notifications enabled
+                rem_rows = conn.execute(
+                    "SELECT * FROM reminders WHERE task_id = ? AND occurrence_date = ?",
                     (task_id, occ_str),
-                ).fetchone()
-                if rem_row is not None and rem_row["status"] == REMINDER_STATUS_CANCELLED and int(rem_row["fired_count"] or 0) == 0:
-                    conn.execute(
-                        "UPDATE reminders SET status = ?, completed_at = NULL, updated_at = ? WHERE id = ?",
-                        (REMINDER_STATUS_WAITING, stamp, rem_row["id"]),
-                    )
+                ).fetchall()
+                for rem_row in rem_rows:
+                    if rem_row["status"] == REMINDER_STATUS_CANCELLED and int(rem_row["fired_count"] or 0) == 0:
+                        conn.execute(
+                            "UPDATE reminders SET status = ?, completed_at = NULL, updated_at = ? WHERE id = ?",
+                            (REMINDER_STATUS_WAITING, stamp, rem_row["id"]),
+                        )
 
     def skip_occurrence(
         self,
@@ -1284,11 +1433,15 @@ class Database:
         title: str,
         fire_at: datetime | str,
         behavior: str,
+        category: str | None = None,
+        notes: str = "",
         call_person: str = "",
         call_phone: str = "",
         important: bool = False,
         task_id: int | None = None,
         occurrence_date: str | None = None,
+        item_kind: str = REMINDER_ITEM_KIND_REMINDER,
+        notify_stage: str = REMINDER_STAGE_MAIN,
         now: datetime | None = None,
     ) -> ReminderRecord:
         clean_title = title.strip()
@@ -1301,6 +1454,26 @@ class Database:
         fire_iso = format_iso_local(fire_dt)
         stamp = format_iso_local(now_local(now))
 
+        if category is None:
+            resolved_cat = (
+                REMINDER_CATEGORY_CALL
+                if (call_person.strip() or call_phone.strip())
+                else REMINDER_CATEGORY_WORK
+            )
+        elif category in REMINDER_CATEGORIES:
+            resolved_cat = category
+        else:
+            resolved_cat = REMINDER_CATEGORY_WORK
+
+        if item_kind == REMINDER_ITEM_KIND_REMINDER and resolved_cat != REMINDER_CATEGORY_CALL:
+            clean_person = ""
+            clean_phone = ""
+        else:
+            clean_person = call_person.strip()
+            clean_phone = call_phone.strip()
+
+        occ_date = occurrence_date or fire_dt.date().isoformat()
+
         with self.connect() as conn:
             cur = conn.execute(
                 """
@@ -1308,21 +1481,25 @@ class Database:
                     task_id, occurrence_date, title, call_person, call_phone,
                     important, behavior, status, fire_at, base_fire_at,
                     last_fired_at, fired_count, step_seq, completed_at,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, NULL, 0, 0, NULL, ?, ?)
+                    created_at, updated_at, category, notes, item_kind, notify_stage
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, NULL, 0, 0, NULL, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task_id,
-                    occurrence_date,
+                    occ_date,
                     clean_title,
-                    call_person.strip(),
-                    call_phone.strip(),
+                    clean_person,
+                    clean_phone,
                     1 if important else 0,
                     behavior,
                     fire_iso,
                     fire_iso,
                     stamp,
                     stamp,
+                    resolved_cat,
+                    notes.strip(),
+                    item_kind,
+                    notify_stage,
                 ),
             )
             rid = int(cur.lastrowid)
@@ -1341,6 +1518,8 @@ class Database:
         title: str,
         fire_at: datetime | str,
         behavior: str,
+        category: str | None = None,
+        notes: str | None = None,
         call_person: str = "",
         call_phone: str = "",
         important: bool = False,
@@ -1361,30 +1540,52 @@ class Database:
             if old is None:
                 raise ValueError(f"Reminder {reminder_id} not found")
 
+            old_cat = old["category"] if "category" in old.keys() and old["category"] in REMINDER_CATEGORIES else REMINDER_CATEGORY_WORK
+            resolved_cat = category if category in REMINDER_CATEGORIES else old_cat
+            resolved_notes = (old["notes"] or "") if notes is None else notes.strip()
+            item_kind = old["item_kind"] if "item_kind" in old.keys() else REMINDER_ITEM_KIND_REMINDER
+
+            if item_kind == REMINDER_ITEM_KIND_REMINDER and resolved_cat != REMINDER_CATEGORY_CALL:
+                clean_person = ""
+                clean_phone = ""
+            else:
+                clean_person = call_person.strip()
+                clean_phone = call_phone.strip()
+
             new_status = old["status"]
             new_step = int(old["step_seq"] or 0)
-            if old["fire_at"] != fire_iso or old["behavior"] != behavior or new_status == REMINDER_STATUS_WAITING_CHOICE:
-                if old["fire_at"] != fire_iso:
-                    new_status = REMINDER_STATUS_WAITING
-                    new_step += 1
+            new_base = old["base_fire_at"]
+            new_occ = old["occurrence_date"]
+            if old["fire_at"] != fire_iso:
+                new_status = REMINDER_STATUS_WAITING
+                new_step += 1
+                new_base = fire_iso
+                if old["task_id"] is None:
+                    new_occ = fire_dt.date().isoformat()
 
             conn.execute(
                 """
                 UPDATE reminders
                 SET title = ?, call_person = ?, call_phone = ?, important = ?,
-                    behavior = ?, status = ?, fire_at = ?, step_seq = ?, updated_at = ?
+                    behavior = ?, status = ?, fire_at = ?, base_fire_at = ?,
+                    occurrence_date = ?, step_seq = ?, updated_at = ?,
+                    category = ?, notes = ?
                 WHERE id = ?
                 """,
                 (
                     clean_title,
-                    call_person.strip(),
-                    call_phone.strip(),
+                    clean_person,
+                    clean_phone,
                     1 if important else 0,
                     behavior,
                     new_status,
                     fire_iso,
+                    new_base,
+                    new_occ,
                     new_step,
                     stamp,
+                    resolved_cat,
+                    resolved_notes,
                     reminder_id,
                 ),
             )
@@ -1413,16 +1614,17 @@ class Database:
                 )
             conn.execute("DELETE FROM reminders WHERE id = ?", (reminder_id,))
 
-    def list_active_reminders(self) -> list[ReminderRecord]:
-        """Return active reminders (waiting / due / waiting_choice) sorted by next reminder time."""
+    def list_active_reminders(self, *, standalone_only: bool = False) -> list[ReminderRecord]:
+        """Return active reminders (waiting / waiting_choice) sorted by next reminder time."""
+        sql = """
+            SELECT * FROM reminders
+            WHERE status IN ('waiting', 'waiting_choice')
+        """
+        if standalone_only:
+            sql += " AND item_kind = 'reminder'"
+        sql += " ORDER BY fire_at ASC, id ASC"
         with self.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM reminders
-                WHERE status IN ('waiting', 'waiting_choice')
-                ORDER BY fire_at ASC, id ASC
-                """
-            ).fetchall()
+            rows = conn.execute(sql).fetchall()
         return [self._row_to_reminder(r) for r in rows]
 
     def list_waiting_choice_reminders(self) -> list[ReminderRecord]:
@@ -1431,10 +1633,84 @@ class Database:
                 """
                 SELECT * FROM reminders
                 WHERE status = 'waiting_choice'
+                  AND item_kind = 'reminder'
                 ORDER BY last_fired_at DESC, id DESC
                 """
             ).fetchall()
         return [self._row_to_reminder(r) for r in rows]
+
+    def list_reminders_for_date(
+        self,
+        day: str | date,
+        *,
+        include_done: bool = False,
+    ) -> list[ReminderRecord]:
+        """Return standalone flexible reminders scheduled for a given local date."""
+        day_str = parse_date(day).isoformat()
+        statuses = "('waiting', 'waiting_choice', 'done', 'removed')" if include_done else "('waiting', 'waiting_choice')"
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM reminders
+                WHERE item_kind = 'reminder'
+                  AND status IN {statuses}
+                  AND substr(fire_at, 1, 10) = ?
+                ORDER BY fire_at ASC, id ASC
+                """,
+                (day_str,),
+            ).fetchall()
+        return [self._row_to_reminder(r) for r in rows]
+
+    def get_pending_past_reminders(self, today: str | date | None = None) -> list[ReminderRecord]:
+        """Return standalone reminders from before today with no final action (never auto-moved/deleted)."""
+        today_str = (parse_date(today) if today is not None else today_local()).isoformat()
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM reminders
+                WHERE item_kind = 'reminder'
+                  AND status IN ('waiting', 'waiting_choice')
+                  AND substr(fire_at, 1, 10) < ?
+                ORDER BY fire_at ASC, id ASC
+                """,
+                (today_str,),
+            ).fetchall()
+        return [self._row_to_reminder(r) for r in rows]
+
+    def get_month_reminder_counts(self, year: int, month: int) -> dict[str, int]:
+        """Return {YYYY-MM-DD: count} for active standalone reminders in the given local month."""
+        first_day = date(year, month, 1)
+        next_month = date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
+        last_day = next_month - timedelta(days=1)
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT substr(fire_at, 1, 10) AS day_str, COUNT(*) AS cnt
+                FROM reminders
+                WHERE item_kind = 'reminder'
+                  AND status IN ('waiting', 'waiting_choice')
+                  AND substr(fire_at, 1, 10) BETWEEN ? AND ?
+                GROUP BY day_str
+                """,
+                (first_day.isoformat(), last_day.isoformat()),
+            ).fetchall()
+        return {r["day_str"]: int(r["cnt"]) for r in rows}
+
+    def get_task_notification_map(self, occurrence_date: str | date) -> dict[int, ReminderRecord]:
+        """Return main notification record per task_id for a given occurrence date."""
+        occ_str = parse_date(occurrence_date).isoformat()
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM reminders
+                WHERE item_kind = 'task_notify'
+                  AND occurrence_date = ?
+                  AND notify_stage = 'main'
+                ORDER BY id ASC
+                """,
+                (occ_str,),
+            ).fetchall()
+        return {int(r["task_id"]): self._row_to_reminder(r) for r in rows if r["task_id"] is not None}
 
     def list_completed_reminders(
         self,
@@ -1446,7 +1722,8 @@ class Database:
         """Return finished/removed one-time or done reminders ordered newest first."""
         sql = """
             SELECT * FROM reminders
-            WHERE status IN ('done', 'removed')
+            WHERE item_kind = 'reminder'
+              AND status IN ('done', 'removed')
         """
         params: list[Any] = []
         if from_date is not None:
@@ -1459,16 +1736,17 @@ class Database:
             needle = f"%{search.strip().lower()}%"
             sql += (
                 " AND (LOWER(title) LIKE ? OR LOWER(call_person) LIKE ?"
+                " OR LOWER(category) LIKE ? OR LOWER(notes) LIKE ?"
                 " OR substr(COALESCE(completed_at, last_fired_at, fire_at), 1, 10) LIKE ?)"
             )
-            params.extend([needle, needle, needle])
+            params.extend([needle, needle, needle, needle, needle])
         sql += " ORDER BY COALESCE(completed_at, last_fired_at, fire_at) DESC, id DESC"
         with self.connect() as conn:
             rows = conn.execute(sql, params).fetchall()
         return [self._row_to_reminder(r) for r in rows]
 
     def ensure_upcoming_task_reminders(self, *, now: datetime | None = None) -> None:
-        """Ensure active repeating/one-time tasks have reminder rows for [today, today+1, today+2]."""
+        """Ensure active repeating/one-time tasks have notification rows for [today, today+1, today+2]."""
         now_dt = now_local(now)
         today_d = now_dt.date()
         lookahead = [today_d + timedelta(days=offset) for offset in (0, 1, 2)]
@@ -1482,7 +1760,7 @@ class Database:
                     """
                     SELECT * FROM tasks
                     WHERE is_paused = 0
-                      AND reminder_mode != 'none'
+                      AND (notify_at_time = 1 OR reminder_mode != 'none')
                       AND due_date <= ?
                     """,
                     (lookahead_end,),
@@ -1670,6 +1948,8 @@ class Database:
                 reminder_mode=str(item.get("reminder_mode") or REMINDER_NONE),
                 custom_minutes=int(item.get("custom_minutes") or 0),
                 reminder_behavior=str(item.get("reminder_behavior") or REMINDER_BEHAVIOR_ONE_TIME),
+                warn_10m_before=bool(item.get("warn_10m_before", False)),
+                notify_at_time=bool(item.get("notify_at_time", False)),
                 now=now,
             )
             existing_sigs.add(sig)

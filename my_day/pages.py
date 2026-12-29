@@ -76,20 +76,25 @@ def _format_task_reminder_summary(task: TaskRecord) -> str:
 
 
 class TodayPage(QWidget):
-    """Split view: Left = Waiting prompts / Progress / QuickAdd / Pending / Normal Schedule / Daily Tasks / Completed; Right = Calendar."""
+    """Split view: Left = Attention reminders / Progress / QuickAdd / Overdue / Tasks / Reminders / Daily Tasks; Right = Calendar."""
 
     quickAddRequested = Signal(str)
     addTaskOnDate = Signal(str)
+    addReminderOnDate = Signal(str)
     editTask = Signal(int)
     deleteTask = Signal(int, str)
     skipTask = Signal(int, str)
     toggleTaskDone = Signal(int, str, bool)
-    movePendingTo = Signal(int, str)
-    moveUnfinishedTomorrow = Signal()
+    snoozeTask = Signal(int, str)
     applyTemplateOnDate = Signal(str)
     loadSampleDay = Signal()
     reminderScheduleChoice = Signal(int, str)
+    reminderMoveNextDay = Signal(int)
+    reminderDoToday = Signal(int)
     reminderDone = Signal(int)
+    reminderRemove = Signal(int)
+    reminderEdit = Signal(int)
+    reminderDelete = Signal(int)
 
     def __init__(self, db: Database, settings_store: SettingsStore, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -116,7 +121,7 @@ class TodayPage(QWidget):
         self.left_layout.setContentsMargins(0, 0, 8, 0)
         self.left_layout.setSpacing(10)
 
-        # Waiting-for-choice reminder prompt cards
+        # Pending / Waiting-choice reminder prompt cards
         self.waiting_box = QVBoxLayout()
         self.waiting_box.setSpacing(6)
         self.left_layout.addLayout(self.waiting_box)
@@ -126,16 +131,16 @@ class TodayPage(QWidget):
         self.brief_box.setSpacing(6)
         self.left_layout.addLayout(self.brief_box)
 
-        # Progress card with normal/daily split
+        # Progress card: compulsory task progress separate from reminders count
         progress_card = QFrame(left_inner)
         progress_card.setObjectName("Card")
         pl = QVBoxLayout(progress_card)
         pl.setContentsMargins(14, 10, 14, 10)
         pl.setSpacing(6)
         prow = QHBoxLayout()
-        prog_title = QLabel("Today's progress", progress_card)
+        prog_title = QLabel("Today's progress (compulsory tasks)", progress_card)
         prog_title.setObjectName("SectionTitle")
-        self.progress_lbl = QLabel("0 of 0 done (0 normal, 0 daily)", progress_card)
+        self.progress_lbl = QLabel("Tasks 0 of 0 done · Reminders today: 0", progress_card)
         self.progress_lbl.setObjectName("MutedLabel")
         prow.addWidget(prog_title)
         prow.addStretch(1)
@@ -152,23 +157,31 @@ class TodayPage(QWidget):
         self.quick_add.previewRequested.connect(self.quickAddRequested.emit)
         self.left_layout.addWidget(self.quick_add)
 
-        # Pending from before section
+        # Overdue compulsory pending from before section
         self.pending_section = QWidget(left_inner)
         self.pending_layout = QVBoxLayout(self.pending_section)
         self.pending_layout.setContentsMargins(0, 0, 0, 0)
         self.pending_layout.setSpacing(6)
         self.left_layout.addWidget(self.pending_section)
 
-        # Normal one-time schedule section
-        sched_hdr = QLabel("Today's schedule", left_inner)
+        # Compulsory tasks today section
+        sched_hdr = QLabel("Today's compulsory tasks", left_inner)
         sched_hdr.setObjectName("SectionTitle")
         self.left_layout.addWidget(sched_hdr)
         self.schedule_layout = QVBoxLayout()
         self.schedule_layout.setSpacing(6)
         self.left_layout.addLayout(self.schedule_layout)
 
+        # Today's flexible reminders section (separate from compulsory tasks!)
+        self.rem_hdr = QLabel("Today's reminders (flexible)", left_inner)
+        self.rem_hdr.setObjectName("SectionTitle")
+        self.left_layout.addWidget(self.rem_hdr)
+        self.reminders_layout = QVBoxLayout()
+        self.reminders_layout.setSpacing(6)
+        self.left_layout.addLayout(self.reminders_layout)
+
         # Completed normal tasks today section
-        self.comp_hdr = QLabel("Completed today", left_inner)
+        self.comp_hdr = QLabel("Completed compulsory tasks today", left_inner)
         self.comp_hdr.setObjectName("SectionTitle")
         self.left_layout.addWidget(self.comp_hdr)
         self.completed_layout = QVBoxLayout()
@@ -176,7 +189,7 @@ class TodayPage(QWidget):
         self.left_layout.addLayout(self.completed_layout)
 
         # Separate Daily tasks section BELOW normal schedule (not mixed!)
-        self.daily_hdr = QLabel("Daily tasks", left_inner)
+        self.daily_hdr = QLabel("Daily tasks (compulsory today)", left_inner)
         self.daily_hdr.setObjectName("SectionTitle")
         self.left_layout.addWidget(self.daily_hdr)
         self.daily_layout = QVBoxLayout()
@@ -199,6 +212,7 @@ class TodayPage(QWidget):
 
         self.day_panel = DayWorkPanel(parent=right_panel)
         self.day_panel.addTaskOnDate.connect(self.addTaskOnDate.emit)
+        self.day_panel.addReminderOnDate.connect(self.addReminderOnDate.emit)
         self.day_panel.applyTemplateOnDate.connect(self.applyTemplateOnDate.emit)
         right_layout.addWidget(self.day_panel, 1)
 
@@ -220,19 +234,38 @@ class TodayPage(QWidget):
 
     def refresh(self, theme_name: str) -> None:
         self.theme_name = theme_name
+        c = DARK_THEME if theme_name == "dark" else LIGHT_THEME
         now_dt = now_local()
         today_d = now_dt.date()
         today_str = today_d.isoformat()
-        tomorrow_str = (today_d + timedelta(days=1)).isoformat()
 
         ensure_in_app_briefs(self.db, self.settings_store.load(), now=now_dt)
 
-        # 1. Waiting-choice reminders ("Next reminder when?" inline prompt)
+        # 1. Pending past reminders + today's waiting-choice reminders
         _clear_layout_widgets(self.waiting_box)
-        for rem in self.db.list_waiting_choice_reminders():
-            w = WaitingReminderCard(rem, theme_name=theme_name, parent=self)
-            w.scheduleChoice.connect(self.reminderScheduleChoice.emit)
+        past_rems = self.db.get_pending_past_reminders(today_d)
+        waiting_rems = self.db.list_waiting_choice_reminders()
+        past_ids = {r.id for r in past_rems}
+        prompted_ids: set[int] = set()
+
+        for rem in past_rems:
+            prompted_ids.add(rem.id)
+            w = WaitingReminderCard(rem, theme_name=theme_name, is_past_pending=True, parent=self)
             w.doneClicked.connect(self.reminderDone.emit)
+            w.doTodayClicked.connect(self.reminderDoToday.emit)
+            w.moveNextDayClicked.connect(self.reminderMoveNextDay.emit)
+            w.removeClicked.connect(self.reminderRemove.emit)
+            self.waiting_box.addWidget(w)
+
+        for rem in waiting_rems:
+            if rem.id in past_ids:
+                continue
+            prompted_ids.add(rem.id)
+            w = WaitingReminderCard(rem, theme_name=theme_name, is_past_pending=False, parent=self)
+            w.scheduleChoice.connect(self.reminderScheduleChoice.emit)
+            w.moveNextDayClicked.connect(self.reminderMoveNextDay.emit)
+            w.doneClicked.connect(self.reminderDone.emit)
+            w.removeClicked.connect(self.reminderRemove.emit)
             self.waiting_box.addWidget(w)
 
         # 2. Morning & Evening briefs
@@ -243,53 +276,64 @@ class TodayPage(QWidget):
                 brief = self.db.get_brief_for_date(kind, today_str)
                 if brief:
                     bw = BriefCard(kind, brief["content"], parent=self)
-                    bw.moveUnfinishedClicked.connect(self.moveUnfinishedTomorrow.emit)
                     self.brief_box.addWidget(bw)
 
-        # 3. Pending from before
+        # 3. Overdue compulsory pending from before (NEVER auto-moved, NO move-to-tomorrow button!)
         _clear_layout_widgets(self.pending_layout)
         pending = self.db.get_pending_past_tasks(today_d)
         self.pending_section.setVisible(len(pending) > 0)
         if pending:
-            phdr = QLabel(f"Pending from before ({len(pending)})", self.pending_section)
+            phdr = QLabel(f"Overdue compulsory pending ({len(pending)})", self.pending_section)
             phdr.setObjectName("SectionTitle")
+            phdr.setStyleSheet(f"color:{c['danger']}; font-weight:700;")
             self.pending_layout.addWidget(phdr)
             for occ in pending:
                 pcard = QFrame(self.pending_section)
-                pcard.setObjectName("PendingCard")
+                pcard.setObjectName("OverduePendingCard")
                 pl = QHBoxLayout(pcard)
                 pl.setContentsMargins(12, 8, 12, 8)
                 pl.setSpacing(8)
+
+                badge = QLabel("TASK · COMPULSORY · OVERDUE", pcard)
+                badge.setStyleSheet(
+                    f"background:{c['danger']}; color:{c['accent_text']}; "
+                    "padding:2px 6px; border-radius:5px; font-weight:700; font-size:10px;"
+                )
+                pl.addWidget(badge)
+
                 time_info = format_time_12h(occ.task.start_time) if occ.task.start_time else "Anytime"
-                info = QLabel(f"<b>{occ.task.title}</b> — from {occ.occurrence_date} ({time_info})", pcard)
+                info = QLabel(f"<b>{occ.task.title}</b> — scheduled {occ.occurrence_date} ({time_info})", pcard)
                 info.setWordWrap(True)
                 pl.addWidget(info, 1)
 
-                btn_today = QPushButton("Move to today", pcard)
-                btn_today.clicked.connect(
-                    lambda _=False, tid=occ.task.id: self.movePendingTo.emit(tid, today_str)
+                btn_done = QPushButton("Mark completed", pcard)
+                btn_done.setObjectName("PrimaryBtn")
+                btn_done.clicked.connect(
+                    lambda _=False, tid=occ.task.id, d=occ.occurrence_date: self.toggleTaskDone.emit(tid, d, True)
                 )
-                btn_tmrw = QPushButton("Move to tomorrow", pcard)
-                btn_tmrw.clicked.connect(
-                    lambda _=False, tid=occ.task.id: self.movePendingTo.emit(tid, tomorrow_str)
+                btn_edit = QPushButton("Edit...", pcard)
+                btn_edit.clicked.connect(
+                    lambda _=False, tid=occ.task.id: self.editTask.emit(tid)
                 )
                 btn_del = QPushButton("Delete", pcard)
                 btn_del.clicked.connect(
                     lambda _=False, tid=occ.task.id, d=occ.occurrence_date: self.deleteTask.emit(tid, d)
                 )
-                pl.addWidget(btn_today)
-                pl.addWidget(btn_tmrw)
+                pl.addWidget(btn_done)
+                pl.addWidget(btn_edit)
                 pl.addWidget(btn_del)
                 self.pending_layout.addWidget(pcard)
 
-        # 4. Split Today's normal schedule vs Daily tasks
+        # 4. Split Today's compulsory tasks vs Today's flexible reminders vs Daily tasks
         _clear_layout_widgets(self.schedule_layout)
+        _clear_layout_widgets(self.reminders_layout)
         _clear_layout_widgets(self.completed_layout)
         _clear_layout_widgets(self.daily_layout)
 
         all_today = [o for o in self.db.get_tasks_for_date(today_d) if not o.is_skipped]
         normal_all = [o for o in all_today if o.task.repeat_mode == REPEAT_ONCE]
         daily_all = [o for o in all_today if o.task.repeat_mode != REPEAT_ONCE]
+        today_rems = self.db.list_reminders_for_date(today_d)
 
         open_normal = [o for o in normal_all if o.is_open]
         done_normal = [o for o in normal_all if o.is_done]
@@ -301,16 +345,26 @@ class TodayPage(QWidget):
         total_all = len(normal_all) + len(daily_all)
 
         self.progress_lbl.setText(
-            f"{total_done} of {total_all} done ({normal_done_n} normal, {daily_done_n} daily)"
+            f"Tasks {total_done} of {total_all} done · Reminders today: {len(today_rems)}"
         )
         self.progress_bar.setValue(int(round((total_done / total_all) * 100)) if total_all else 0)
 
-        if not normal_all and not daily_all:
+        today_notif_map = self.db.get_task_notification_map(today_str)
+        today_snoozes = {
+            tid: rem.fire_at
+            for tid, rem in today_notif_map.items()
+            if rem.status == "waiting"
+        }
+
+        if not normal_all and not daily_all and not today_rems:
             empty_card = QFrame(self)
             empty_card.setObjectName("Card")
             el = QHBoxLayout(empty_card)
             el.setContentsMargins(14, 12, 14, 12)
-            msg = QLabel("Nothing scheduled for today yet. Use Quick add or '+ Add task' to plan your day.", empty_card)
+            msg = QLabel(
+                "Nothing scheduled for today yet. Use Quick add, '+ Add Task (compulsory)', or '+ Add Reminder (flexible)'.",
+                empty_card,
+            )
             msg.setObjectName("MutedLabel")
             msg.setWordWrap(True)
             sample_btn = QPushButton("Load sample day", empty_card)
@@ -320,16 +374,33 @@ class TodayPage(QWidget):
             self.schedule_layout.addWidget(empty_card)
         elif not open_normal:
             msg_txt = (
-                "All normal tasks for today are completed!"
+                "All one-time compulsory tasks for today are completed!"
                 if done_normal
-                else "No normal one-time tasks for today."
+                else "No one-time compulsory tasks for today."
             )
             lbl = QLabel(msg_txt, self)
             lbl.setObjectName("MutedLabel")
             self.schedule_layout.addWidget(lbl)
         else:
             for occ in open_normal:
-                self.schedule_layout.addWidget(self._make_task_card(occ))
+                self.schedule_layout.addWidget(
+                    self._make_task_card(occ, snoozed_until=today_snoozes.get(occ.task.id))
+                )
+
+        # Today's flexible reminders (skip ones already shown in top waiting_box so there are no duplicate cards)
+        visible_today_rems = [r for r in today_rems if r.id not in prompted_ids]
+        self.rem_hdr.setText(f"Today's reminders — flexible ({len(today_rems)})")
+        if not today_rems:
+            r_empty = QLabel("No reminders scheduled for today.", self)
+            r_empty.setObjectName("MutedLabel")
+            self.reminders_layout.addWidget(r_empty)
+        elif not visible_today_rems:
+            r_note = QLabel("See due reminder action prompt at the top of Today.", self)
+            r_note.setObjectName("MutedLabel")
+            self.reminders_layout.addWidget(r_note)
+        else:
+            for rem in visible_today_rems:
+                self.reminders_layout.addWidget(self._make_reminder_card(rem))
 
         self.comp_hdr.setVisible(len(done_normal) > 0)
         for occ in done_normal:
@@ -343,41 +414,85 @@ class TodayPage(QWidget):
             self.daily_layout.addWidget(empty_d)
         else:
             for occ in daily_all:
-                self.daily_layout.addWidget(self._make_task_card(occ))
+                self.daily_layout.addWidget(
+                    self._make_task_card(occ, snoozed_until=today_snoozes.get(occ.task.id))
+                )
 
         # 5. Right calendar + selected date panel
         self.calendar.set_theme(theme_name)
         month_summary = self.db.get_month_summary(self.cal_year, self.cal_month)
-        self.calendar.set_month_data(self.cal_year, self.cal_month, month_summary, self.selected_date)
+        month_rem_counts = self.db.get_month_reminder_counts(self.cal_year, self.cal_month)
+        self.calendar.set_month_data(
+            self.cal_year,
+            self.cal_month,
+            month_summary,
+            self.selected_date,
+            reminder_counts=month_rem_counts,
+        )
         sel_occs = self.db.get_tasks_for_date(self.selected_date)
+        sel_rems = self.db.list_reminders_for_date(self.selected_date)
+        sel_notif_map = self.db.get_task_notification_map(self.selected_date)
+        sel_snoozes = {
+            tid: rem.fire_at
+            for tid, rem in sel_notif_map.items()
+            if rem.status == "waiting"
+        }
         self.day_panel.render_day(
             self.selected_date,
             sel_occs,
+            reminders=sel_rems,
+            snooze_map=sel_snoozes,
             theme_name=theme_name,
             on_toggle=self.toggleTaskDone.emit,
             on_edit=self.editTask.emit,
             on_delete=self.deleteTask.emit,
             on_skip=self.skipTask.emit,
+            on_snooze_task=self.snoozeTask.emit,
+            on_rem_done=self.reminderDone.emit,
+            on_rem_next_day=self.reminderMoveNextDay.emit,
+            on_rem_choice=self.reminderScheduleChoice.emit,
+            on_rem_remove=self.reminderRemove.emit,
+            on_rem_edit=self.reminderEdit.emit,
+            on_rem_delete=self.reminderDelete.emit,
         )
 
-    def _make_task_card(self, occ: TaskOccurrence) -> TaskRowCard:
-        card = TaskRowCard(occ, theme_name=self.theme_name, parent=self)
+    def _make_task_card(self, occ: TaskOccurrence, *, snoozed_until: str | None = None) -> TaskRowCard:
+        card = TaskRowCard(occ, theme_name=self.theme_name, snoozed_until=snoozed_until, parent=self)
         card.toggleDone.connect(self.toggleTaskDone.emit)
         card.editRequested.connect(self.editTask.emit)
         card.deleteRequested.connect(self.deleteTask.emit)
         card.skipRequested.connect(self.skipTask.emit)
+        card.snoozeRequested.connect(self.snoozeTask.emit)
+        return card
+
+    def _make_reminder_card(self, rem: ReminderRecord) -> ReminderRowCard:
+        card = ReminderRowCard(rem, theme_name=self.theme_name, parent=self)
+        card.doneClicked.connect(self.reminderDone.emit)
+        card.moveNextDayClicked.connect(self.reminderMoveNextDay.emit)
+        card.scheduleChoice.connect(self.reminderScheduleChoice.emit)
+        card.removeClicked.connect(self.reminderRemove.emit)
+        card.editClicked.connect(self.reminderEdit.emit)
+        card.deleteClicked.connect(self.reminderDelete.emit)
         return card
 
 
 class CalendarPage(QWidget):
-    """Dedicated Month Calendar + selected date work panel (normal & daily separated)."""
+    """Dedicated Month Calendar + selected date work panel (Compulsory tasks, Daily tasks, Reminders)."""
 
     addTaskOnDate = Signal(str)
+    addReminderOnDate = Signal(str)
     editTask = Signal(int)
     deleteTask = Signal(int, str)
     skipTask = Signal(int, str)
     toggleTaskDone = Signal(int, str, bool)
+    snoozeTask = Signal(int, str)
     applyTemplateOnDate = Signal(str)
+    reminderScheduleChoice = Signal(int, str)
+    reminderMoveNextDay = Signal(int)
+    reminderDone = Signal(int)
+    reminderRemove = Signal(int)
+    reminderEdit = Signal(int)
+    reminderDelete = Signal(int)
 
     def __init__(self, db: Database, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -401,6 +516,7 @@ class CalendarPage(QWidget):
 
         self.day_panel = DayWorkPanel(parent=splitter)
         self.day_panel.addTaskOnDate.connect(self.addTaskOnDate.emit)
+        self.day_panel.addReminderOnDate.connect(self.addReminderOnDate.emit)
         self.day_panel.applyTemplateOnDate.connect(self.applyTemplateOnDate.emit)
 
         splitter.addWidget(self.calendar)
@@ -423,16 +539,35 @@ class CalendarPage(QWidget):
         self.theme_name = theme_name
         self.calendar.set_theme(theme_name)
         summary = self.db.get_month_summary(self.cal_year, self.cal_month)
-        self.calendar.set_month_data(self.cal_year, self.cal_month, summary, self.selected_date)
+        rem_counts = self.db.get_month_reminder_counts(self.cal_year, self.cal_month)
+        self.calendar.set_month_data(
+            self.cal_year,
+            self.cal_month,
+            summary,
+            self.selected_date,
+            reminder_counts=rem_counts,
+        )
         occs = self.db.get_tasks_for_date(self.selected_date)
+        rems = self.db.list_reminders_for_date(self.selected_date)
+        notif_map = self.db.get_task_notification_map(self.selected_date)
+        snoozes = {tid: rem.fire_at for tid, rem in notif_map.items() if rem.status == "waiting"}
         self.day_panel.render_day(
             self.selected_date,
             occs,
+            reminders=rems,
+            snooze_map=snoozes,
             theme_name=theme_name,
             on_toggle=self.toggleTaskDone.emit,
             on_edit=self.editTask.emit,
             on_delete=self.deleteTask.emit,
             on_skip=self.skipTask.emit,
+            on_snooze_task=self.snoozeTask.emit,
+            on_rem_done=self.reminderDone.emit,
+            on_rem_next_day=self.reminderMoveNextDay.emit,
+            on_rem_choice=self.reminderScheduleChoice.emit,
+            on_rem_remove=self.reminderRemove.emit,
+            on_rem_edit=self.reminderEdit.emit,
+            on_rem_delete=self.reminderDelete.emit,
         )
 
 
@@ -466,9 +601,9 @@ class DailyTasksPage(QWidget):
         ll.setSpacing(8)
 
         lhdr = QHBoxLayout()
-        ltitle = QLabel("Daily Tasks (Repeating)", left_frame)
+        ltitle = QLabel("Daily Tasks (Repeating · Compulsory each day)", left_frame)
         ltitle.setObjectName("SectionTitle")
-        add_btn = QPushButton("+ Add daily task", left_frame)
+        add_btn = QPushButton("🎯 + Add daily task", left_frame)
         add_btn.setObjectName("PrimaryBtn")
         add_btn.clicked.connect(self.addDailyTask.emit)
         lhdr.addWidget(ltitle, 1)
@@ -581,6 +716,11 @@ class DailyTasksPage(QWidget):
                 info = QVBoxLayout()
                 info.setSpacing(3)
                 top_row = QHBoxLayout()
+                kind_badge = QLabel("TASK · COMPULSORY", card)
+                kind_badge.setStyleSheet(
+                    f"background:{c['accent_soft']}; color:{c['accent']}; padding:2px 6px; border-radius:5px; font-weight:700; font-size:10px;"
+                )
+                top_row.addWidget(kind_badge)
                 t_lbl = QLabel(f"<b>{task.title}</b>", card)
                 if is_done_today:
                     t_lbl.setStyleSheet(f"color:{c['text_muted']}; text-decoration: line-through;")
@@ -704,6 +844,8 @@ class DailyTasksPage(QWidget):
                 "reminder_mode": o.task.reminder_mode,
                 "custom_minutes": o.task.custom_minutes,
                 "reminder_behavior": o.task.reminder_behavior,
+                "warn_10m_before": o.task.warn_10m_before,
+                "notify_at_time": o.task.notify_at_time,
             }
             for o in today_occs
         ]
@@ -756,13 +898,16 @@ class DailyTasksPage(QWidget):
 
 
 class RemindersPage(QWidget):
-    """Dedicated Reminders tab sorted by next reminder time, with + Add reminder and A/B controls."""
+    """Dedicated Reminders tab grouped by Pending / Today / Tomorrow / Upcoming, with flexible actions."""
 
     addReminderClicked = Signal()
     editReminderClicked = Signal(int)
     deleteReminderClicked = Signal(int)
     scheduleChoiceClicked = Signal(int, str)
+    moveNextDayClicked = Signal(int)
+    doTodayClicked = Signal(int)
     doneClicked = Signal(int)
+    removeClicked = Signal(int)
 
     def __init__(self, db: Database, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -774,7 +919,7 @@ class RemindersPage(QWidget):
         root.setSpacing(10)
 
         hdr = QHBoxLayout()
-        title = QLabel("Reminders", self)
+        title = QLabel("Reminders (Flexible)", self)
         title.setObjectName("SectionTitle")
         self.summary_lbl = QLabel("", self)
         self.summary_lbl.setObjectName("MutedLabel")
@@ -782,8 +927,8 @@ class RemindersPage(QWidget):
         self.show_done_cb = QCheckBox("Show finished", self)
         self.show_done_cb.toggled.connect(lambda: self.refresh(self.theme_name))
 
-        add_btn = QPushButton("+ Add reminder", self)
-        add_btn.setObjectName("PrimaryBtn")
+        add_btn = QPushButton("🔔 + Add Reminder (flexible)", self)
+        add_btn.setObjectName("ReminderBtn")
         add_btn.clicked.connect(self.addReminderClicked.emit)
 
         hdr.addWidget(title)
@@ -804,20 +949,26 @@ class RemindersPage(QWidget):
 
     def refresh(self, theme_name: str) -> None:
         self.theme_name = theme_name
-        self.db.ensure_upcoming_task_reminders(now=now_local())
-        active = self.db.list_active_reminders()
+        today_d = today_local()
+        today_str = today_d.isoformat()
+        tomorrow_str = (today_d + timedelta(days=1)).isoformat()
+
+        active = self.db.list_active_reminders(standalone_only=True)
         waiting_cnt = sum(1 for r in active if r.status == "waiting_choice")
-        self.summary_lbl.setText(
-            f"{len(active)} active"
-            + (f" · {waiting_cnt} waiting for next-reminder choice" if waiting_cnt else "")
-        )
+        pending_cnt = sum(1 for r in active if r.fire_at[:10] < today_str)
+        parts = [f"{len(active)} active"]
+        if pending_cnt:
+            parts.append(f"{pending_cnt} pending from before")
+        if waiting_cnt:
+            parts.append(f"{waiting_cnt} waiting for choice")
+        self.summary_lbl.setText(" · ".join(parts))
 
         _clear_layout_widgets(self.list_layout, keep_tail=1)
         insert_idx = 0
 
         if not active:
             empty = QLabel(
-                "No active reminders. Click '+ Add reminder' to create a one-time or ask-next reminder.",
+                "No active reminders. Click '🔔 + Add Reminder (flexible)' to create one.",
                 self.container,
             )
             empty.setObjectName("MutedLabel")
@@ -825,14 +976,35 @@ class RemindersPage(QWidget):
             self.list_layout.insertWidget(insert_idx, empty)
             insert_idx += 1
         else:
-            for rem in active:
-                card = ReminderRowCard(rem, theme_name=theme_name, parent=self.container)
-                card.scheduleChoice.connect(self.scheduleChoiceClicked.emit)
-                card.doneClicked.connect(self.doneClicked.emit)
-                card.editClicked.connect(self.editReminderClicked.emit)
-                card.deleteClicked.connect(self.deleteReminderClicked.emit)
-                self.list_layout.insertWidget(insert_idx, card)
+            groups = [
+                ("Pending from before", [r for r in active if r.fire_at[:10] < today_str], True),
+                (f"Today ({today_str})", [r for r in active if r.fire_at[:10] == today_str], False),
+                (f"Tomorrow ({tomorrow_str})", [r for r in active if r.fire_at[:10] == tomorrow_str], False),
+                ("Upcoming", [r for r in active if r.fire_at[:10] > tomorrow_str], False),
+            ]
+            for label, items, is_past in groups:
+                if not items:
+                    continue
+                ghdr = QLabel(f"{label} ({len(items)})", self.container)
+                ghdr.setObjectName("SectionTitle")
+                self.list_layout.insertWidget(insert_idx, ghdr)
                 insert_idx += 1
+                for rem in items:
+                    card = ReminderRowCard(
+                        rem,
+                        theme_name=theme_name,
+                        is_past_pending=is_past,
+                        parent=self.container,
+                    )
+                    card.scheduleChoice.connect(self.scheduleChoiceClicked.emit)
+                    card.moveNextDayClicked.connect(self.moveNextDayClicked.emit)
+                    card.doTodayClicked.connect(self.doTodayClicked.emit)
+                    card.doneClicked.connect(self.doneClicked.emit)
+                    card.removeClicked.connect(self.removeClicked.emit)
+                    card.editClicked.connect(self.editReminderClicked.emit)
+                    card.deleteClicked.connect(self.deleteReminderClicked.emit)
+                    self.list_layout.insertWidget(insert_idx, card)
+                    insert_idx += 1
 
         if self.show_done_cb.isChecked():
             finished = self.db.list_completed_reminders()
@@ -843,6 +1015,7 @@ class RemindersPage(QWidget):
                 insert_idx += 1
                 for rem in finished[:50]:
                     card = ReminderRowCard(rem, theme_name=theme_name, parent=self.container)
+                    card.moveNextDayClicked.connect(self.moveNextDayClicked.emit)
                     card.editClicked.connect(self.editReminderClicked.emit)
                     card.deleteClicked.connect(self.deleteReminderClicked.emit)
                     self.list_layout.insertWidget(insert_idx, card)
@@ -943,7 +1116,7 @@ class CompletedPage(QWidget):
                 cl = QHBoxLayout(card)
                 cl.setContentsMargins(12, 8, 12, 8)
                 info = QVBoxLayout()
-                title = QLabel(f"✓ {occ.task.title}", card)
+                title = QLabel(f"✓ {occ.task.title}  [TASK · COMPULSORY]", card)
                 title.setStyleSheet("text-decoration: line-through;")
                 comp_dt = parse_iso_local(occ.completed_at)
                 comp_txt = comp_dt.strftime("%I:%M %p").lstrip("0") if comp_dt else ""
@@ -979,11 +1152,11 @@ class CompletedPage(QWidget):
                 cl = QHBoxLayout(card)
                 cl.setContentsMargins(12, 8, 12, 8)
                 info = QVBoxLayout()
-                t_lbl = QLabel(f"🔔 {rem.title}", card)
+                t_lbl = QLabel(f"🔔 {rem.title}  [REMINDER · FLEXIBLE · {rem.category}]", card)
                 fired_dt = parse_iso_local(rem.last_fired_at or rem.completed_at or rem.fire_at)
                 fired_txt = fired_dt.strftime("%Y-%m-%d %I:%M %p").lstrip("0") if fired_dt else rem.fire_at
                 beh_lbl = REMINDER_BEHAVIOR_LABELS.get(rem.behavior, rem.behavior)
-                st_lbl = "Removed after one-time popup" if rem.status == "removed" else "Done"
+                st_lbl = "Removed after popup" if rem.status == "removed" else "Done"
                 call_txt = f" · Call {rem.call_person}" if rem.call_person else ""
                 meta = QLabel(f"{beh_lbl} · {st_lbl} · {fired_txt}{call_txt}", card)
                 meta.setObjectName("MutedLabel")

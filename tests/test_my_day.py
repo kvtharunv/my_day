@@ -27,7 +27,13 @@ from my_day.constants import (
     REMINDER_AT_START,
     REMINDER_BEHAVIOR_ASK_NEXT,
     REMINDER_BEHAVIOR_ONE_TIME,
+    REMINDER_CATEGORY_CALL,
+    REMINDER_CATEGORY_PAYMENT,
+    REMINDER_CATEGORY_WORK,
+    REMINDER_ITEM_KIND_REMINDER,
+    REMINDER_ITEM_KIND_TASK_NOTIFY,
     REMINDER_STATUS_DONE,
+    REMINDER_STATUS_FIRED,
     REMINDER_STATUS_REMOVED,
     REMINDER_STATUS_WAITING,
     REMINDER_STATUS_WAITING_CHOICE,
@@ -43,10 +49,16 @@ from my_day.db import Database
 from my_day.notify import NotifyResult, send_desktop_notification
 from my_day.quick_add import format_reminder_preview, parse_quick_add
 from my_day.reminders import (
+    build_evening_review,
     build_morning_brief,
+    handle_popup_action,
     mark_reminder_done,
+    move_reminder_to_next_day,
+    move_reminder_to_today,
+    remove_reminder,
     run_reminder_check,
     schedule_next_reminder,
+    snooze_task_notification,
 )
 from my_day.settings import SettingsStore
 from my_day.timeutil import LOCAL_TZ, date_for_dt
@@ -146,6 +158,35 @@ class QuickAddTests(unittest.TestCase):
         self.assertEqual(r.due_date, "2027-01-05")
         self.assertEqual(r.start_time, "14:30")
 
+    def test_quick_add_non_call_reminders_and_uncertain_cases(self) -> None:
+        r_work = parse_quick_add("Remind me to send report today 4 PM", now=self.now)
+        self.assertTrue(r_work.ok)
+        self.assertEqual(r_work.item_kind, "reminder")
+        self.assertEqual(r_work.reminder_category, REMINDER_CATEGORY_WORK)
+        self.assertEqual(r_work.title, "Send report")
+        self.assertEqual(r_work.due_date, "2026-12-29")
+        self.assertEqual(r_work.start_time, "16:00")
+        self.assertIn("Reminder (Work)", format_reminder_preview(r_work))
+
+        r_pay = parse_quick_add("Remind me to pay electricity bill tomorrow 10 AM", now=self.now)
+        self.assertTrue(r_pay.ok)
+        self.assertEqual(r_pay.item_kind, "reminder")
+        self.assertEqual(r_pay.reminder_category, REMINDER_CATEGORY_PAYMENT)
+
+        r_task = parse_quick_add("Send report today 4 PM", now=self.now)
+        self.assertTrue(r_task.ok)
+        self.assertEqual(r_task.item_kind, "task")
+
+        # Reminder without time asks instead of guessing
+        r_notime = parse_quick_add("Remind me to send report", now=self.now)
+        self.assertFalse(r_notime.ok)
+        self.assertTrue(r_notime.needs_clarification)
+
+        # Ambiguous phrasing asks whether Task or Reminder
+        r_unsure = parse_quick_add("Remind John 4 PM", now=self.now)
+        self.assertFalse(r_unsure.ok)
+        self.assertTrue(r_unsure.kind_uncertain)
+
 
 class RecurrenceAndDailyTasksTests(TempEnvMixin, unittest.TestCase):
     def test_daily_complete_today_leaves_tomorrow_open(self) -> None:
@@ -241,7 +282,7 @@ class RecurrenceAndDailyTasksTests(TempEnvMixin, unittest.TestCase):
             now=datetime(2026, 12, 29, 8, 10, tzinfo=LOCAL_TZ),
             sender=lambda t, b, **k: (fired.append(t), NotifyResult(True))[1],
         )
-        self.assertEqual(fired, ["Stretch"])
+        self.assertEqual(fired, ["Compulsory task: Stretch"])
 
     def test_tick_daily_task_updates_overview_and_tomorrow_stays_pending(self) -> None:
         daily = self.db.create_task(title="Journal", due_date="2026-12-29", repeat_mode=REPEAT_DAILY)
@@ -820,21 +861,109 @@ assert [b.text().split(" (")[0] for b in win.tab_buttons] == [
     "Today", "Calendar", "Daily Tasks", "Reminders", "Completed"
 ]
 assert "Reminders (1)" == win.tab_buttons[3].text()
-assert win.today_page.progress_lbl.text() == "2 of 3 done (1 normal, 1 daily)"
+assert win.today_page.progress_lbl.text() == "Tasks 2 of 3 done · Reminders today: 1"
 assert not any("QtWebEngine" in m for m in sys.modules)
 
-# Dialogs instantiate cleanly
+# Dialogs instantiate cleanly and visibly differ
 r_dlg = ReminderEditorDialog(parent=win)
 assert r_dlg.behavior_group.selected_behavior() is None  # No hidden default
+cats = [r_dlg.category_combo.itemData(i) for i in range(r_dlg.category_combo.count())]
+assert cats == ["Work", "Call", "Meeting", "Payment", "Personal", "Other"]
+assert r_dlg.category_combo.currentData() == "Work"
+r_lbls = " ".join(lbl.text() for lbl in r_dlg.findChildren(type(win.date_lbl)))
+assert "Flexible" in r_lbls and "move it to next day" in r_lbls
+assert r_dlg.person_edit.isHidden()
+assert r_dlg.phone_edit.isHidden()
+r_dlg.category_combo.setCurrentIndex(r_dlg.category_combo.findData("Call"))
+assert not r_dlg.person_edit.isHidden()
+assert not r_dlg.phone_edit.isHidden()
+r_dlg.person_edit.setText("ShouldClear")
+r_dlg.category_combo.setCurrentIndex(r_dlg.category_combo.findData("Work"))
+r_dlg.title_edit.setText("Send report")
+r_dlg.behavior_group.rb_one_time.setChecked(True)
+vals_work = r_dlg.values()
+assert vals_work["category"] == "Work"
+assert vals_work["call_person"] == ""
 r_dlg.close()
 
 c_dlg = CustomDateTimeDialog(title="Call clinic", parent=win)
 c_dlg.close()
 
 t_dlg = TaskEditorDialog(daily_only=True, parent=win)
+t_lbls = " ".join(lbl.text() for lbl in t_dlg.findChildren(type(win.date_lbl)))
+assert "Compulsory" in t_lbls and "must complete on this day" in t_lbls
+assert t_dlg.values()["notify_at_time"] is True
 t_dlg.close()
 
+# Calendar day view has separate Compulsory tasks, Daily tasks, and Reminders sections
+from PySide6.QtWidgets import QLabel, QPushButton
+from my_day.widgets import ReminderRowCard, TaskRowCard, WaitingReminderCard
+day_labels = [l.text() for l in win.calendar_page.day_panel.findChildren(QLabel)]
+assert any(t.startswith("Compulsory tasks") for t in day_labels)
+assert any(t.startswith("Daily tasks") for t in day_labels)
+assert any(t.startswith("Reminders") for t in day_labels)
+
+# Overdue compulsory task card shows Mark completed + Snooze 10 min, NO next-day button
+overdue_task = db.create_task(
+    title="Overdue report",
+    due_date=today_d,
+    start_time=(now_local() - timedelta(hours=1)).strftime("%H:%M"),
+    notify_at_time=True,
+)
+win.refresh_all()
+task_cards = [c for c in win.today_page.findChildren(TaskRowCard) if c.task.id == overdue_task.id]
+assert task_cards, "Expected overdue TaskRowCard on TodayPage"
+tc_btns = [b.text() for b in task_cards[0].findChildren(QPushButton)]
+assert "Mark completed" in tc_btns
+assert "Snooze notification 10 minutes" in tc_btns
+assert not any("next day" in txt.lower() for txt in tc_btns)
+assert any(l.text() == "TASK · COMPULSORY" for l in task_cards[0].findChildren(QLabel))
+
+# Flexible reminder card shows REMINDER · FLEXIBLE + category + 4 actions
+work_rem = db.create_reminder(
+    title="Buy materials",
+    category="Work",
+    fire_at=now_local() + timedelta(hours=1),
+    behavior=REMINDER_BEHAVIOR_ONE_TIME,
+)
+win.refresh_all()
+rem_cards = [c for c in win.reminders_page.findChildren(ReminderRowCard) if c.findChildren(QLabel)]
+assert any(
+    any(l.text() == "REMINDER · FLEXIBLE" for l in c.findChildren(QLabel))
+    and any(b.text() == "I will do it next day" for b in c.findChildren(QPushButton))
+    and any(b.text() == "Next reminder..." for b in c.findChildren(QPushButton))
+    and any(b.text() == "Remove" for b in c.findChildren(QPushButton))
+    for c in rem_cards
+)
+
+# Past pending reminder shows Do today + I will do it next day + Done + Remove
+past_rem = db.create_reminder(
+    title="Old reminder",
+    category="Work",
+    fire_at=now_local() - timedelta(days=1),
+    behavior=REMINDER_BEHAVIOR_ASK_NEXT,
+)
+win.refresh_all()
+past_cards = win.today_page.findChildren(WaitingReminderCard)
+assert any(
+    any(b.text() == "Do today" for b in c.findChildren(QPushButton))
+    and any(b.text() == "I will do it next day" for b in c.findChildren(QPushButton))
+    for c in past_cards
+)
+
+# Quick Add preview supports non-call reminders and switching Task <-> Reminder
+qa_rem_dlg = QuickAddPreviewDialog(parse_quick_add("Remind me to send report today 4 PM"), parent=win)
+assert qa_rem_dlg.selected_kind() == "reminder"
+assert qa_rem_dlg.rem_category_combo.currentData() == "Work"
+assert qa_rem_dlg.rem_person_edit.isHidden()
+qa_rem_dlg.rb_task.setChecked(True)
+assert qa_rem_dlg.selected_kind() == "task"
+qa_rem_dlg.rb_reminder.setChecked(True)
+assert qa_rem_dlg.selected_kind() == "reminder"
+qa_rem_dlg.close()
+
 qa_dlg = QuickAddPreviewDialog(parse_quick_add("Call someone tomorrow 11 AM remind 10 min before"), parent=win)
+assert qa_dlg.selected_kind() == "task"
 assert qa_dlg.behavior_group is not None and qa_dlg.behavior_group.selected_behavior() is None
 qa_dlg.close()
 
@@ -854,6 +983,379 @@ win.close()
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
+
+class FlexibleReminderAndCompulsoryTaskTests(TempEnvMixin, unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.settings.save_full(
+            {
+                "notifications_on": True,
+                "morning_brief": {"on": False, "time": "08:00"},
+                "evening_brief": {"on": False, "time": "20:30"},
+            }
+        )
+
+    def test_work_reminder_saves_without_person_phone_and_fires_at_scheduled_time(self) -> None:
+        popups: list[tuple[str, str]] = []
+        rem = self.db.create_reminder(
+            title="Send report",
+            category=REMINDER_CATEGORY_WORK,
+            notes="Q4 summary PDF",
+            call_person="Ignored Person",
+            call_phone="12345",
+            fire_at=datetime(2026, 12, 29, 16, 0, tzinfo=LOCAL_TZ),
+            behavior=REMINDER_BEHAVIOR_ONE_TIME,
+        )
+        self.assertEqual(rem.category, REMINDER_CATEGORY_WORK)
+        self.assertEqual(rem.call_person, "")
+        self.assertEqual(rem.call_phone, "")
+        self.assertEqual(rem.notes, "Q4 summary PDF")
+        self.assertEqual(len(self.db.list_reminders_for_date("2026-12-29")), 1)
+
+        s = run_reminder_check(
+            self.db,
+            self.settings,
+            now=datetime(2026, 12, 29, 16, 0, tzinfo=LOCAL_TZ),
+            sender=lambda t, b, **k: (popups.append((t, b)), NotifyResult(True))[1],
+        )
+        self.assertEqual(s.sent, 1)
+        self.assertEqual(popups[0][0], "Reminder (Work): Send report")
+        self.assertIn("Q4 summary PDF", popups[0][1])
+
+    def test_move_to_next_day_moves_date_preserves_time_and_fires_tomorrow(self) -> None:
+        popups: list[str] = []
+        rem = self.db.create_reminder(
+            title="Buy materials",
+            category=REMINDER_CATEGORY_WORK,
+            fire_at=datetime(2026, 12, 29, 16, 0, tzinfo=LOCAL_TZ),
+            behavior=REMINDER_BEHAVIOR_ASK_NEXT,
+        )
+        # Fire at 16:00 -> waiting_choice; snooze 10m to 16:10, then move to next day -> still 16:00 tomorrow!
+        run_reminder_check(
+            self.db,
+            self.settings,
+            now=datetime(2026, 12, 29, 16, 0, tzinfo=LOCAL_TZ),
+            sender=lambda t, b, **k: (popups.append(t), NotifyResult(True))[1],
+        )
+        schedule_next_reminder(
+            self.db,
+            rem.id,
+            "10m",
+            now=datetime(2026, 12, 29, 16, 2, tzinfo=LOCAL_TZ),
+        )
+        moved_dt = move_reminder_to_next_day(
+            self.db,
+            rem.id,
+            now=datetime(2026, 12, 29, 16, 5, tzinfo=LOCAL_TZ),
+        )
+        self.assertEqual(moved_dt, datetime(2026, 12, 30, 16, 0, tzinfo=LOCAL_TZ))
+        self.assertEqual(len(self.db.list_reminders_for_date("2026-12-29")), 0)
+        tmrw = self.db.list_reminders_for_date("2026-12-30")
+        self.assertEqual(len(tmrw), 1)
+        self.assertEqual(tmrw[0].status, REMINDER_STATUS_WAITING)
+        self.assertEqual(self.db.get_month_reminder_counts(2026, 12)["2026-12-30"], 1)
+        self.assertIn("Moved to next day", [h["status"] for h in self.db.get_reminder_history()])
+
+        # Fires tomorrow at 16:00
+        run_reminder_check(
+            self.db,
+            self.settings,
+            now=datetime(2026, 12, 30, 15, 59, tzinfo=LOCAL_TZ),
+            sender=lambda t, b, **k: (popups.append(t), NotifyResult(True))[1],
+        )
+        self.assertEqual(len(popups), 1)
+        run_reminder_check(
+            self.db,
+            self.settings,
+            now=datetime(2026, 12, 30, 16, 0, tzinfo=LOCAL_TZ),
+            sender=lambda t, b, **k: (popups.append(t), NotifyResult(True))[1],
+        )
+        self.assertEqual(len(popups), 2)
+
+    def test_moved_one_time_reminder_still_fires_once_on_new_day_and_removes(self) -> None:
+        popups: list[str] = []
+        rem = self.db.create_reminder(
+            title="Pay electricity bill",
+            category=REMINDER_CATEGORY_PAYMENT,
+            fire_at=datetime(2026, 12, 29, 15, 0, tzinfo=LOCAL_TZ),
+            behavior=REMINDER_BEHAVIOR_ONE_TIME,
+        )
+        moved_dt = move_reminder_to_next_day(
+            self.db,
+            rem.id,
+            now=datetime(2026, 12, 29, 14, 50, tzinfo=LOCAL_TZ),
+        )
+        self.assertEqual(moved_dt, datetime(2026, 12, 30, 15, 0, tzinfo=LOCAL_TZ))
+        self.assertEqual(len(self.db.list_reminders_for_date("2026-12-29")), 0)
+
+        run_reminder_check(
+            self.db,
+            self.settings,
+            now=datetime(2026, 12, 30, 15, 0, tzinfo=LOCAL_TZ),
+            sender=lambda t, b, **k: (popups.append(t), NotifyResult(True))[1],
+        )
+        self.assertEqual(len(popups), 1)
+        self.assertEqual(self.db.get_reminder(rem.id).status, REMINDER_STATUS_REMOVED)
+        self.assertEqual(len(self.db.list_active_reminders(standalone_only=True)), 0)
+        run_reminder_check(
+            self.db,
+            self.settings,
+            now=datetime(2026, 12, 30, 15, 10, tzinfo=LOCAL_TZ),
+            sender=lambda t, b, **k: (popups.append(t), NotifyResult(True))[1],
+        )
+        self.assertEqual(len(popups), 1)
+
+    def test_no_action_reminder_stays_pending_next_morning_and_in_morning_brief(self) -> None:
+        rem = self.db.create_reminder(
+            title="Send invoice",
+            category=REMINDER_CATEGORY_WORK,
+            fire_at=datetime(2026, 12, 29, 17, 0, tzinfo=LOCAL_TZ),
+            behavior=REMINDER_BEHAVIOR_ASK_NEXT,
+        )
+        run_reminder_check(
+            self.db,
+            self.settings,
+            now=datetime(2026, 12, 29, 17, 0, tzinfo=LOCAL_TZ),
+            sender=lambda *a, **k: NotifyResult(True),
+        )
+        # Next morning Dec 30: not auto-moved or auto-deleted
+        pending_past = self.db.get_pending_past_reminders(date(2026, 12, 30))
+        self.assertEqual([r.id for r in pending_past], [rem.id])
+        self.assertEqual(len(self.db.list_reminders_for_date("2026-12-30")), 0)
+        mb = build_morning_brief(self.db, now=datetime(2026, 12, 30, 8, 30, tzinfo=LOCAL_TZ))
+        self.assertEqual(mb["pending_reminders_count"], 1)
+        self.assertIn("Send invoice", mb["body"])
+
+        # User can choose Do today or Remove
+        move_reminder_to_today(self.db, rem.id, now=datetime(2026, 12, 30, 8, 35, tzinfo=LOCAL_TZ))
+        self.assertEqual(len(self.db.list_reminders_for_date("2026-12-30")), 1)
+        self.assertTrue(remove_reminder(self.db, rem.id, now=datetime(2026, 12, 30, 8, 36, tzinfo=LOCAL_TZ)))
+        self.assertEqual(self.db.get_reminder(rem.id).status, REMINDER_STATUS_REMOVED)
+        self.assertIn("Removed", [h["status"] for h in self.db.get_reminder_history()])
+
+    def test_compulsory_task_notifications_snooze_overdue_and_completion_cancels(self) -> None:
+        popups: list[tuple[str, str, object]] = []
+
+        def fake_sender(title: str, body: str, **kwargs) -> NotifyResult:
+            popups.append((title, body, kwargs.get("actions")))
+            return NotifyResult(True)
+
+        task = self.db.create_task(
+            title="Submit tax filing",
+            due_date="2026-12-29",
+            start_time="16:00",
+            warn_10m_before=True,
+            notify_at_time=True,
+        )
+        # Task notifications are NOT flexible reminders
+        self.assertEqual(len(self.db.list_active_reminders(standalone_only=True)), 0)
+        task_notifs = self.db.list_active_reminders(standalone_only=False)
+        self.assertEqual(len(task_notifs), 2)
+        for tn in task_notifs:
+            self.assertEqual(tn.item_kind, REMINDER_ITEM_KIND_TASK_NOTIFY)
+            self.assertIsNone(move_reminder_to_next_day(self.db, tn.id))
+
+        # 15:50 -> 10-minute warning
+        run_reminder_check(
+            self.db,
+            self.settings,
+            now=datetime(2026, 12, 29, 15, 50, tzinfo=LOCAL_TZ),
+            sender=fake_sender,
+        )
+        self.assertEqual(len(popups), 1)
+        self.assertEqual(popups[0][0], "Compulsory task in 10 min: Submit tax filing")
+
+        # 16:00 -> main compulsory popup
+        run_reminder_check(
+            self.db,
+            self.settings,
+            now=datetime(2026, 12, 29, 16, 0, tzinfo=LOCAL_TZ),
+            sender=fake_sender,
+        )
+        self.assertEqual(len(popups), 2)
+        self.assertEqual(popups[1][0], "Compulsory task: Submit tax filing")
+        self.assertEqual(popups[1][2], [("done", "Mark completed"), ("snooze_10m", "Snooze 10 min")])
+
+        # Snooze 10 min keeps task due on 2026-12-29 and fires snoozed notification at 16:12
+        snooze_dt = snooze_task_notification(
+            self.db,
+            task.id,
+            "2026-12-29",
+            minutes=10,
+            now=datetime(2026, 12, 29, 16, 2, tzinfo=LOCAL_TZ),
+        )
+        self.assertEqual(snooze_dt, datetime(2026, 12, 29, 16, 12, tzinfo=LOCAL_TZ))
+        self.assertEqual(self.db.get_task(task.id).due_date, "2026-12-29")
+        self.assertEqual(len(self.db.get_tasks_for_date("2026-12-29")), 1)
+        self.assertEqual(len(self.db.get_tasks_for_date("2026-12-30")), 0)
+
+        run_reminder_check(
+            self.db,
+            self.settings,
+            now=datetime(2026, 12, 29, 16, 12, tzinfo=LOCAL_TZ),
+            sender=fake_sender,
+        )
+        self.assertEqual(len(popups), 3)
+
+        # Incomplete stays overdue next morning and appears in evening review without auto-move
+        ev = build_evening_review(self.db, now=datetime(2026, 12, 29, 20, 30, tzinfo=LOCAL_TZ))
+        self.assertEqual(ev["overdue_count"], 1)
+        self.assertIn("Submit tax filing", ev["unfinished_titles"])
+        pending_next_morning = self.db.get_pending_past_tasks(date(2026, 12, 30))
+        self.assertEqual([o.task.id for o in pending_next_morning], [task.id])
+
+        # Completing a second compulsory task cancels pending notifications and records Completed with time
+        task2 = self.db.create_task(
+            title="Approve payroll",
+            due_date="2026-12-29",
+            start_time="18:00",
+            warn_10m_before=True,
+            notify_at_time=True,
+        )
+        self.db.set_occurrence_done(
+            task2.id,
+            "2026-12-29",
+            done=True,
+            now=datetime(2026, 12, 29, 17, 15, tzinfo=LOCAL_TZ),
+        )
+        # Neither 17:50 warning nor 18:00 main popup should fire
+        run_reminder_check(
+            self.db,
+            self.settings,
+            now=datetime(2026, 12, 29, 18, 5, tzinfo=LOCAL_TZ),
+            sender=fake_sender,
+        )
+        self.assertEqual(len(popups), 3)
+        hist = self.db.get_reminder_history()
+        statuses = [h["status"] for h in hist]
+        self.assertIn("Completed", statuses)
+        self.assertIn("Cancelled", statuses)
+
+        # Popup action snooze + done works for compulsory tasks too
+        task3 = self.db.create_task(
+            title="Send bank wire",
+            due_date="2026-12-29",
+            start_time="19:00",
+            notify_at_time=True,
+        )
+        run_reminder_check(
+            self.db,
+            self.settings,
+            now=datetime(2026, 12, 29, 19, 0, tzinfo=LOCAL_TZ),
+            sender=fake_sender,
+        )
+        main_notif = self.db.get_task_notification_map("2026-12-29")[task3.id]
+        self.assertEqual(main_notif.status, REMINDER_STATUS_FIRED)
+        self.assertTrue(
+            handle_popup_action(
+                self.db,
+                main_notif.id,
+                "snooze_10m",
+                expected_step_seq=main_notif.step_seq,
+                now=datetime(2026, 12, 29, 19, 1, tzinfo=LOCAL_TZ),
+            )
+        )
+        snoozed_notif = self.db.get_task_notification_map("2026-12-29")[task3.id]
+        self.assertEqual(snoozed_notif.status, REMINDER_STATUS_WAITING)
+        self.assertTrue(
+            handle_popup_action(
+                self.db,
+                snoozed_notif.id,
+                "done",
+                expected_step_seq=snoozed_notif.step_seq,
+                now=datetime(2026, 12, 29, 19, 2, tzinfo=LOCAL_TZ),
+            )
+        )
+        self.assertTrue(self.db.get_tasks_for_date("2026-12-29")[-1].is_done)
+
+    def test_v2_to_v3_migration_preserves_call_reminders_and_compulsory_tasks(self) -> None:
+        v2_path = self.tmp_path / "legacy_v2.db"
+        with closing(sqlite3.connect(str(v2_path))) as c:
+            with c:
+                c.executescript(
+                    """
+                    CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    INSERT INTO schema_meta (key, value) VALUES ('v2_reminders_migrated', '1');
+                    CREATE TABLE tasks (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        title TEXT NOT NULL,
+                        notes TEXT NOT NULL DEFAULT '',
+                        due_date TEXT NOT NULL,
+                        start_time TEXT,
+                        priority TEXT NOT NULL DEFAULT 'normal',
+                        important INTEGER NOT NULL DEFAULT 0,
+                        task_type TEXT NOT NULL DEFAULT 'Task',
+                        call_person TEXT NOT NULL DEFAULT '',
+                        call_phone TEXT NOT NULL DEFAULT '',
+                        repeat_mode TEXT NOT NULL DEFAULT 'once',
+                        reminder_mode TEXT NOT NULL DEFAULT 'none',
+                        custom_minutes INTEGER NOT NULL DEFAULT 0,
+                        reminder_custom_at TEXT,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL DEFAULT '',
+                        series_id TEXT,
+                        is_paused INTEGER NOT NULL DEFAULT 0,
+                        reminder_behavior TEXT NOT NULL DEFAULT 'one_time'
+                    );
+                    CREATE TABLE task_instances (
+                        task_id INTEGER NOT NULL,
+                        occurrence_date TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        completed_at TEXT,
+                        PRIMARY KEY (task_id, occurrence_date)
+                    );
+                    CREATE TABLE reminders (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        task_id INTEGER,
+                        occurrence_date TEXT,
+                        title TEXT NOT NULL,
+                        call_person TEXT NOT NULL DEFAULT '',
+                        call_phone TEXT NOT NULL DEFAULT '',
+                        important INTEGER NOT NULL DEFAULT 0,
+                        behavior TEXT NOT NULL DEFAULT 'one_time',
+                        status TEXT NOT NULL DEFAULT 'waiting',
+                        fire_at TEXT NOT NULL,
+                        base_fire_at TEXT NOT NULL,
+                        last_fired_at TEXT,
+                        fired_count INTEGER NOT NULL DEFAULT 0,
+                        step_seq INTEGER NOT NULL DEFAULT 0,
+                        completed_at TEXT,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    INSERT INTO tasks (id, title, due_date, start_time, task_type, repeat_mode, reminder_mode, created_at)
+                    VALUES (10, 'Finish audit', '2026-12-29', '11:00', 'Task', 'once', '10m_before', '2026-12-29T08:00:00+05:30');
+                    INSERT INTO reminders (id, task_id, occurrence_date, title, call_person, call_phone, behavior, status, fire_at, base_fire_at, created_at, updated_at)
+                    VALUES
+                        (20, NULL, NULL, 'Call Ramesh', 'Ramesh', '+91-99999', 'ask_next', 'waiting', '2026-12-29T14:00:00+05:30', '2026-12-29T14:00:00+05:30', '2026-12-29T08:00:00+05:30', '2026-12-29T08:00:00+05:30'),
+                        (21, 10, '2026-12-29', 'Finish audit', '', '', 'one_time', 'waiting', '2026-12-29T10:50:00+05:30', '2026-12-29T10:50:00+05:30', '2026-12-29T08:00:00+05:30', '2026-12-29T08:00:00+05:30');
+                    """
+                )
+
+        migrated = Database(v2_path)
+        t = migrated.get_task(10)
+        self.assertIsNotNone(t)
+        assert t is not None
+        self.assertTrue(t.is_compulsory)
+        self.assertTrue(t.notify_at_time)
+        self.assertTrue(t.warn_10m_before)
+
+        call_rem = migrated.get_reminder(20)
+        self.assertIsNotNone(call_rem)
+        assert call_rem is not None
+        self.assertEqual(call_rem.item_kind, REMINDER_ITEM_KIND_REMINDER)
+        self.assertEqual(call_rem.category, REMINDER_CATEGORY_CALL)
+        self.assertEqual(call_rem.call_person, "Ramesh")
+        self.assertEqual(call_rem.call_phone, "+91-99999")
+        self.assertEqual(call_rem.behavior, REMINDER_BEHAVIOR_ASK_NEXT)
+        self.assertEqual(call_rem.occurrence_date, "2026-12-29")
+
+        task_rem = migrated.get_reminder(21)
+        self.assertIsNotNone(task_rem)
+        assert task_rem is not None
+        self.assertEqual(task_rem.item_kind, REMINDER_ITEM_KIND_TASK_NOTIFY)
+        self.assertEqual([r.id for r in migrated.list_active_reminders(standalone_only=True)], [20])
 
 
 if __name__ == "__main__":

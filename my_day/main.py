@@ -10,7 +10,7 @@ from . import __version__
 from .constants import APP_NAME, get_db_path, get_settings_path
 from .db import Database
 from .notify import run_popup_watch
-from .reminders import mark_reminder_done, run_reminder_check, schedule_next_reminder
+from .reminders import handle_popup_action, run_reminder_check
 from .settings import SettingsStore
 
 
@@ -80,21 +80,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.reminder_id is not None and chosen in ("done", "snooze_10m"):
             db = Database(db_path)
-            if chosen == "done":
-                mark_reminder_done(
-                    db,
-                    args.reminder_id,
-                    expected_step_seq=args.step_seq,
-                    source="popup",
-                )
-            elif chosen == "snooze_10m":
-                schedule_next_reminder(
-                    db,
-                    args.reminder_id,
-                    "10m",
-                    expected_step_seq=args.step_seq,
-                    source="popup",
-                )
+            handle_popup_action(
+                db,
+                args.reminder_id,
+                chosen,
+                expected_step_seq=args.step_seq,
+                source="popup",
+            )
         return 0
 
     if args.check_reminders:

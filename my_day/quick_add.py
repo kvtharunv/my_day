@@ -14,6 +14,12 @@ from .constants import (
     REMINDER_1D,
     REMINDER_1H,
     REMINDER_AT_START,
+    REMINDER_CATEGORY_CALL,
+    REMINDER_CATEGORY_MEETING,
+    REMINDER_CATEGORY_OTHER,
+    REMINDER_CATEGORY_PAYMENT,
+    REMINDER_CATEGORY_PERSONAL,
+    REMINDER_CATEGORY_WORK,
     REMINDER_CUSTOM,
     REMINDER_LABELS,
     REMINDER_NONE,
@@ -94,6 +100,10 @@ class QuickAddParseResult:
     reminder_mode: str
     custom_minutes: int
     explicit_date: bool
+    item_kind: str = "task"  # "task" | "reminder"
+    kind_uncertain: bool = False
+    reminder_category: str = REMINDER_CATEGORY_WORK
+    warn_10m_before: bool = False
     preview_reminder_time: str | None = None
     questions: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -120,8 +130,20 @@ def _extract_call_person(title: str) -> str:
     return " ".join(words[:3])
 
 
+def _detect_reminder_category(cleaned_title: str) -> str:
+    if re.search(r"(?i)\bcall\b", cleaned_title):
+        return REMINDER_CATEGORY_CALL
+    if re.search(r"(?i)\b(?:meeting|meet)\b", cleaned_title):
+        return REMINDER_CATEGORY_MEETING
+    if re.search(r"(?i)\b(?:pay|bill|rent|electricity|water|tax|emi|invoice|fee|recharge)\b", cleaned_title):
+        return REMINDER_CATEGORY_PAYMENT
+    if re.search(r"(?i)\b(?:doctor|dentist|grocer|family|birthday|personal|home|mom|dad)\b", cleaned_title):
+        return REMINDER_CATEGORY_PERSONAL
+    return REMINDER_CATEGORY_WORK
+
+
 def parse_quick_add(text: str, *, now: datetime | None = None) -> QuickAddParseResult:
-    """Parse plain-English task text using strict local rules; never silently guesses on bad input."""
+    """Parse plain-English task/reminder text using strict local rules; asks if unsure."""
     now_dt = now_local(now)
     today_d = now_dt.date()
     raw = text or ""
@@ -146,13 +168,17 @@ def parse_quick_add(text: str, *, now: datetime | None = None) -> QuickAddParseR
             reminder_mode=REMINDER_NONE,
             custom_minutes=0,
             explicit_date=False,
-            questions=["Please enter a task description (for example: 'Call someone tomorrow 11 AM')."],
+            questions=["Please enter a description (for example: 'Remind me to send report today 4 PM' or 'Call someone tomorrow 11 AM')."],
         )
 
-    # 1. Parse reminder clause first so numbers like "10 min before" aren't confused with times
+    # 1. Detect reminder offset phrase vs standalone Reminder intent
     reminder_mode = REMINDER_NONE
     custom_minutes = 0
     reminder_requested = False
+    item_kind = "task"
+    kind_uncertain = False
+    warn_10m_before = False
+    stripped_reminder_prefix = False
 
     rem_patterns = [
         (
@@ -182,11 +208,12 @@ def parse_quick_add(text: str, *, now: datetime | None = None) -> QuickAddParseR
                 reminder_mode = REMINDER_AT_START
             else:
                 qty = int(m.group(1))
-                if qty <= 0 and unit != "at_start":
+                if qty <= 0:
                     questions.append("Reminder offset must be greater than 0.")
                 elif unit == "minutes":
                     if qty == 10:
                         reminder_mode = REMINDER_10M
+                        warn_10m_before = True
                     elif qty == 60:
                         reminder_mode = REMINDER_1H
                     elif qty == 1440:
@@ -211,12 +238,40 @@ def parse_quick_add(text: str, *, now: datetime | None = None) -> QuickAddParseR
             working = _remove_span(working, m.start(), m.end())
             break
 
-    if not matched_rem and re.search(r"(?i)\bremind\b", working):
-        reminder_requested = True
-        questions.append(
-            "Could not understand the reminder phrase — try 'remind 10 min before', "
-            "'remind 1 hour before', 'remind 1 day before', or 'remind at start'."
+    if not matched_rem:
+        lead_rem_pat = re.compile(
+            r"(?i)^(?:please\s+)?(?:remind\s+me(?:\s+to|\s+about)?|reminder(?:\s+to|\s*:)?)\s+"
         )
+        trail_rem_pat = re.compile(r"(?i)\bremind\s+me\b")
+        bare_rem_pat = re.compile(r"(?i)^(?:please\s+)?(?:remind\s+me|reminder)\s*$")
+        if bare_rem_pat.match(working):
+            item_kind = "reminder"
+            reminder_mode = REMINDER_AT_START
+            stripped_reminder_prefix = True
+            working = ""
+        elif m_lead := lead_rem_pat.search(working):
+            item_kind = "reminder"
+            reminder_mode = REMINDER_AT_START
+            stripped_reminder_prefix = True
+            working = working[m_lead.end():].strip()
+        elif m_trail := trail_rem_pat.search(working):
+            item_kind = "reminder"
+            reminder_mode = REMINDER_AT_START
+            stripped_reminder_prefix = True
+            working = _remove_span(working, m_trail.start(), m_trail.end())
+        elif re.search(r"(?i)\bremind(?:er)?\b", working):
+            # Unclear phrase like "remind someday" or "Remind John 4 PM"
+            if re.search(r"(?i)\bremind\s+someday\b", working):
+                reminder_requested = True
+                questions.append(
+                    "Could not understand the reminder phrase — try 'remind 10 min before', "
+                    "'remind 1 hour before', 'remind 1 day before', or 'Remind me to ...'."
+                )
+            else:
+                kind_uncertain = True
+                questions.append(
+                    "Unsure whether you want a Compulsory Task or a Flexible Reminder — please choose below."
+                )
 
     # 2. Parse priority / important flags
     important = False
@@ -416,14 +471,23 @@ def parse_quick_add(text: str, *, now: datetime | None = None) -> QuickAddParseR
 
     if reminder_requested and reminder_mode != REMINDER_NONE and start_time is None:
         questions.append("A reminder offset requires a start time (for example '11 AM' or '14:30').")
+    if item_kind == "reminder" and start_time is None:
+        questions.append("A reminder requires a scheduled notification time (for example '4 PM' or '16:00').")
+    if item_kind == "reminder" and repeat_mode != REPEAT_ONCE:
+        kind_uncertain = True
+        questions.append(
+            "Reminders are for one day's work, whereas repeating items are Daily Tasks — please choose Task or Reminder below."
+        )
 
-    # 6. Clean remaining title and detect task_type / call_person
+    # 6. Clean remaining title and detect task_type / reminder_category / call_person
     cleaned = re.sub(r"\s+", " ", working).strip(" ,;-")
     # Strip dangling trailing prepositions left after removing time/date tokens
     cleaned = re.sub(r"(?i)\s+(?:at|on|@)$", "", cleaned).strip(" ,;-")
+    if stripped_reminder_prefix and cleaned and cleaned[0].islower():
+        cleaned = cleaned[0].upper() + cleaned[1:]
 
     if not cleaned:
-        questions.append("What is the task title? (Only date/time/modifiers were found.)")
+        questions.append("What is the title? (Only date/time/modifiers were found.)")
 
     task_type = TYPE_TASK
     call_person = ""
@@ -434,6 +498,12 @@ def parse_quick_add(text: str, *, now: datetime | None = None) -> QuickAddParseR
         task_type = TYPE_MEETING
     elif re.search(r"(?i)\broutine\b", cleaned):
         task_type = TYPE_ROUTINE
+
+    reminder_category = (
+        _detect_reminder_category(cleaned)
+        if item_kind == "reminder"
+        else (REMINDER_CATEGORY_CALL if task_type == TYPE_CALL else REMINDER_CATEGORY_WORK)
+    )
 
     preview_reminder_time: str | None = None
     if reminder_mode != REMINDER_NONE and start_time is not None:
@@ -462,6 +532,10 @@ def parse_quick_add(text: str, *, now: datetime | None = None) -> QuickAddParseR
         reminder_mode=reminder_mode,
         custom_minutes=custom_minutes,
         explicit_date=explicit_date,
+        item_kind=item_kind,
+        kind_uncertain=kind_uncertain,
+        reminder_category=reminder_category,
+        warn_10m_before=warn_10m_before,
         preview_reminder_time=preview_reminder_time,
         questions=questions,
         warnings=warnings,
@@ -470,8 +544,11 @@ def parse_quick_add(text: str, *, now: datetime | None = None) -> QuickAddParseR
 
 def format_reminder_preview(res: QuickAddParseResult) -> str:
     """Human-readable reminder summary for Quick Add preview."""
+    if res.item_kind == "reminder":
+        t_part = res.preview_reminder_time or (format_time_12h(res.start_time) if res.start_time else "Time needed")
+        return f"Reminder ({res.reminder_category}) -> {t_part}"
     if res.reminder_mode == REMINDER_NONE:
-        return "None"
+        return "At scheduled time" if res.start_time else "None"
     label = REMINDER_LABELS.get(res.reminder_mode, res.reminder_mode)
     if res.reminder_mode == REMINDER_CUSTOM and res.custom_minutes:
         label = f"{res.custom_minutes} min before"
