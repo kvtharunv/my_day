@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -501,7 +502,20 @@ class MyDayMainWindow(QMainWindow):
 
 def launch_gui(db_path: Path | None = None, config_dir: Path | None = None) -> int:
     """Launch the PySide6 Qt Widgets GUI application."""
-    app = QApplication.instance() or QApplication(sys.argv)
+    app = QApplication.instance()
+    if app is None:
+        if sys.platform.startswith("linux") and not (
+            os.environ.get("DISPLAY")
+            or os.environ.get("WAYLAND_DISPLAY")
+            or os.environ.get("QT_QPA_PLATFORM")
+        ):
+            print(
+                "My Day GUI requires a graphical session (DISPLAY or WAYLAND_DISPLAY is not set). "
+                "Use 'my-day --check-reminders' for headless mode.",
+                file=sys.stderr,
+            )
+            return 1
+        app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setDesktopFileName("my-day")
 

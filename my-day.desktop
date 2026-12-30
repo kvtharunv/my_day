@@ -6,6 +6,6 @@ Exec=/home/tom/.local/bin/my-day
 Icon=org.gnome.Todo
 Terminal=false
 Type=Application
-Categories=Office;TaskManagement;Utility;
+Categories=Office;Calendar;
 StartupNotify=true
 Keywords=todo;tasks;reminder;calendar;

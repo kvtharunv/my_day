@@ -812,6 +812,29 @@ class CLICheckerAndGuiSmokeTests(TempEnvMixin, unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("skipped=1", proc.stdout)
 
+    def test_gui_missing_display_exits_cleanly_without_abort(self) -> None:
+        env = dict(os.environ)
+        for key in ("DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM"):
+            env.pop(key, None)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "my_day",
+                "--db",
+                str(self.db_path),
+                "--config-dir",
+                str(self.config_dir),
+            ],
+            cwd=str(PROJECT_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("graphical session", proc.stderr)
+
     def test_pyside6_gui_five_tabs_split_progress_and_dialogs(self) -> None:
         env = dict(os.environ)
         env["QT_QPA_PLATFORM"] = "offscreen"

@@ -29,3 +29,19 @@ Local-only Fedora desktop to-do and screen-reminder app built with Python 3, PyS
 - Use **Backup...** (in Completed tab or Settings) to copy the SQLite DB safely and export a JSON snapshot to a chosen folder.
 - Restore from backup is out of scope for v1.
 - No account, no cloud, no internet, no telemetry, no web server, no open port.
+
+## Android Phone App (`android/`)
+A native Kotlin + Jetpack Compose + Material 3 port lives in `android/` (package `com.myday.app`, `minSdk = 26`, `targetSdk = 35`), using device-local timezone, SQLite, `AlarmManager` exact/inexact alarms, notification action buttons (`Done` / `Snooze 10m`), boot rescheduling, and JSON backup export via Storage Access Framework.
+
+- Build debug APK & run unit tests:
+  ```bash
+  cd android
+  JAVA_HOME=/home/tom/Downloads/android-studio/jbr JAVA_TOOL_OPTIONS="-Djava.net.preferIPv4Stack=true" ./gradlew testDebugUnitTest assembleDebug
+  ```
+- Debug APK path: `android/app/build/outputs/apk/debug/app-debug.apk`
+- Install onto a connected Android phone (USB debugging enabled) or emulator:
+  ```bash
+  adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+  ```
+- Or open `/home/tom/Projects/my-day/android` directly in Android Studio and press **Run**.
+

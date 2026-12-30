@@ -12,6 +12,7 @@ cp "$SCRIPT_DIR/.local-bin-my-day" "$BIN_DIR/my-day"
 chmod +x "$BIN_DIR/my-day"
 
 cp "$SCRIPT_DIR/my-day.desktop" "$APP_DIR/my-day.desktop"
+chmod +x "$APP_DIR/my-day.desktop"
 cp "$SCRIPT_DIR/my-day-reminders.service" "$UNIT_DIR/my-day-reminders.service"
 cp "$SCRIPT_DIR/my-day-reminders.timer" "$UNIT_DIR/my-day-reminders.timer"
 
